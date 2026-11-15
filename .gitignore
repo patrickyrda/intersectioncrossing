@@ -219,3 +219,12 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Claude Code: personal files only (the shared setup stays in git)
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Agent loop temporary files
+verdict.txt
+
+# Simulation raw output
+sumo_output/
