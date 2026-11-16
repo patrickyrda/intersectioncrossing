@@ -228,3 +228,6 @@ verdict.txt
 
 # Simulation raw output
 sumo_output/
+
+# Agent loop logs (full transcripts of each agent run)
+logs/

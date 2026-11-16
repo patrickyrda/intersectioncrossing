@@ -7,9 +7,8 @@ Closes #
 - [ ] Verifier verdict: PASS
 
 ## Learning material
-- Walkthrough: learning/PR-XX.md
-- Cards: learning/cards/PR-XX.csv
+- Walkthrough: learning/issue-XX.md
 
 ## Human review
-- [ ] /quiz-me done
+- [ ] Walkthrough read
 - [ ] Diff read and understood
