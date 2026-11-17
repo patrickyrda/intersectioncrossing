@@ -25,8 +25,8 @@
 | `id` | `str` | unique name, e.g. `"L1"` | not empty |
 | `lane` | `str` | lane label | one of `LANES` |
 | `movement` | `str` | where the vehicle goes | `"straight"` only, at stage 1 |
-| `arrival_time` | `float` | seconds: earliest time it could enter the conflict zone if no other vehicle were in its way (free flow) | `>= 0` |
-| `crossing_time` | `float` | seconds: how long it occupies the conflict zone | `> 0` |
+| `arrival_time` | `float` | seconds: earliest time it could enter the conflict zone if no other vehicle were in its way (free flow) | finite and `>= 0` (`nan` and `inf` are invalid) |
+| `crossing_time` | `float` | seconds: how long it occupies the conflict zone | finite and `> 0` (`nan` and `inf` are invalid) |
 
 - An invalid value raises `ValueError` when the vehicle is created
   (in `__post_init__`), with a message that names the field.
