@@ -64,5 +64,7 @@ If a spec is unclear or missing, stop and say so in your output. Never guess.
 - Never edit `specs/`, never edit the verifier's tests.
 - Never edit `report/` unless you are the report agent.
 - Commit messages: `T01: short description (#<issue number>)`.
+- Never add `Co-Authored-By` lines, "Generated with Claude Code" or session links
+  to commits or pull requests.
 - If the ticket is ambiguous or you are blocked, write the question in your
   output and stop.
