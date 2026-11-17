@@ -12,7 +12,8 @@ Turn this idea into one ticket for the agent loop: $ARGUMENTS
 If no idea was given, ask for one in a single sentence.
 
 ## 1. Gather context
-- Read the relevant section of `specs/` and the existing modules in `src/aim/` and `tests/`.
+- Read `specs/README.md` (the index of specs) first, then the relevant spec
+  section, and the existing modules in `src/aim/` and `tests/`.
 - Run `gh issue list --state all --limit 50` to find the next T-number, possible
   duplicates, and the tickets this one depends on.
 
