@@ -1,7 +1,8 @@
 """Agent loop: takes `agent-ready` GitHub issues and turns each one into a pull request.
 
 For each ticket:
-    implementer -> verifier (retry up to MAX_ATTEMPTS) -> tutor -> push branch -> open PR
+    implementer -> verifier (retry up to MAX_ATTEMPTS) -> tutor (rerun once if the
+    walkthrough is missing) -> push branch -> open PR
 
 Each role runs as a separate `claude -p` process with a fresh context and its own tools.
 The script, not the agents, decides PASS/FAIL (verifier verdict + pytest + ruff + scope),
@@ -30,6 +31,8 @@ PROMPTS = ROOT / "prompts"
 LOGS = ROOT / "logs"
 BASE = "main"
 MAX_ATTEMPTS = 3
+TUTOR_ATTEMPTS = 2
+HOOKS_DIR = ".githooks"
 
 # Model per role: None = your default model. Aliases: "sonnet", "opus", "haiku".
 MODELS: dict[str, str | None] = {"implementer": None, "verifier": None, "tutor": "sonnet"}
@@ -49,6 +52,12 @@ TEST_TOOLS = [
     "Bash(pytest *)",
     "Bash(python -m ruff *)",
     "Bash(ruff *)",
+]
+TUTOR_TOOLS = READ_TOOLS + [
+    *COMMIT_TOOLS,
+    "Edit(learning/**)",
+    "Bash(python -c *)",
+    "Bash(python learning/scratch/*)",
 ]
 SKIP_LABELS = {"blocked", "in-progress", "human", "needs-review"}
 
@@ -206,7 +215,7 @@ def render(prompt_file: str, ticket: Ticket, **extra: str) -> str:
 
 @dataclass
 class AgentRun:
-    """The outcome of one agent run: final message, session id, error and log file."""
+    """The outcome of one agent run: final message, session id, error, log file and stats."""
 
     role: str
     name: str
@@ -214,6 +223,14 @@ class AgentRun:
     session_id: str = ""
     error: str = ""
     log: Path = field(default_factory=Path)
+    turns: int = 0
+    seconds: float = 0.0
+    cost: float = 0.0
+
+    def resume_hint(self) -> str:
+        """How to reopen this run in Claude Code, e.g. for the PR description."""
+        hint = f"`claude --resume {self.name}`"
+        return hint + (f" (session id `{self.session_id}`)" if self.session_id else "")
 
 
 def describe_tool(block: dict) -> str:
@@ -221,6 +238,33 @@ def describe_tool(block: dict) -> str:
     args = block.get("input", {})
     detail = args.get("command") or args.get("file_path") or args.get("pattern") or ""
     return f"{block.get('name', '?')}: {str(detail).splitlines()[0][:90] if detail else ''}"
+
+
+def first_lines(text: str, count: int, width: int) -> list[str]:
+    """The first `count` non-empty lines of a text, each cut to `width` characters."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    cut = [line if len(line) <= width else line[: width - 3] + "..." for line in lines[:count]]
+    if len(lines) > count:
+        cut.append("...")
+    return cut
+
+
+def duration(seconds: float) -> str:
+    """Format a duration for the console, e.g. 134 -> '2m14s', 9.6 -> '10s'."""
+    seconds = round(seconds)
+    return f"{seconds // 60}m{seconds % 60:02d}s" if seconds >= 60 else f"{seconds}s"
+
+
+def print_summary(run: AgentRun) -> None:
+    """Print one agent's stats, session id and the start of its final message."""
+    say(
+        f"    done: {duration(run.seconds)}, {run.turns} turns, ${run.cost:.2f},"
+        f" session {run.session_id or '?'}"
+    )
+    if run.error:  # first line only: the full error goes to the feedback and the log
+        say(f"    ERROR: {first_lines(run.error, 1, 150)[0]}")
+    for i, line in enumerate(first_lines(run.text, 3, 150)):
+        say(("    final: " if i == 0 else "           ") + line)
 
 
 def run_agent(role: str, ticket: Ticket, prompt: str, tools: list[str], attempt: int) -> AgentRun:
@@ -261,6 +305,8 @@ def run_agent(role: str, ticket: Ticket, prompt: str, tools: list[str], attempt:
     proc.stdin.close()
 
     last_text = ""
+    calls: dict[str, str] = {}  # tool call id -> short description, to name refused calls
+    refused: set[str] = set()
     with result.log.open("w", encoding="utf-8") as log:
         for line in proc.stdout:
             log.write(line)
@@ -269,25 +315,43 @@ def run_agent(role: str, ticket: Ticket, prompt: str, tools: list[str], attempt:
             except json.JSONDecodeError:
                 continue
             kind = event.get("type")
-            if kind == "system" and event.get("session_id"):
-                result.session_id = event["session_id"]
+            if kind == "system":
+                result.session_id = event.get("session_id") or result.session_id
+                if event.get("subtype") == "permission_denied":
+                    call_id = event.get("tool_use_id", "")
+                    refused.add(call_id)
+                    say(f"      ! refused: {calls.get(call_id, event.get('tool_name', '?'))}")
             elif kind == "assistant":
                 for block in event.get("message", {}).get("content", []):
                     if block.get("type") == "tool_use":
+                        calls[block.get("id", "")] = describe_tool(block)
                         say(f"      {describe_tool(block)}")
                     elif block.get("type") == "text" and block.get("text", "").strip():
                         last_text = block["text"]
+                        say(f"      » {first_lines(last_text, 1, 110)[0]}")
             elif kind == "result":
-                result.session_id = event.get("session_id", result.session_id)
+                result.session_id = event.get("session_id") or result.session_id
                 result.text = event.get("result") or last_text
+                result.turns = event.get("num_turns") or 0
+                result.seconds = (event.get("duration_ms") or 0) / 1000
+                result.cost = event.get("total_cost_usd") or 0.0
                 if event.get("is_error") or event.get("subtype") != "success":
                     result.error = f"run ended with '{event.get('subtype')}'"
+                # Refusals not reported live (older Claude Code versions) are listed here.
+                for denial in event.get("permission_denials") or []:
+                    if denial.get("tool_use_id") not in refused:
+                        block = {
+                            "name": denial.get("tool_name"),
+                            "input": denial.get("tool_input") or {},
+                        }
+                        say(f"      ! refused: {describe_tool(block)}")
     stderr = proc.stderr.read()
     proc.wait()
     if not result.text:
         result.text = last_text
     if proc.returncode != 0 and not result.error:
         result.error = f"agent exited with code {proc.returncode}: {stderr.strip()[:500]}"
+    print_summary(result)
     return result
 
 
@@ -318,6 +382,17 @@ def scope_violations(ticket: Ticket) -> list[str]:
         for f in changed
         if f not in allowed and not f.startswith(("tests/adversarial/", "learning/"))
     ]
+
+
+def walkthrough_path(ticket: Ticket) -> str:
+    """Where the tutor must write this ticket's walkthrough."""
+    return f"learning/issue-{ticket.number}.md"
+
+
+def has_walkthrough(ticket: Ticket) -> bool:
+    """True if this branch has committed the ticket's walkthrough."""
+    changed = git("diff", "--name-only", f"{BASE}...HEAD").splitlines()
+    return walkthrough_path(ticket) in changed
 
 
 def revert_out_of_scope(ticket: Ticket, files: list[str]) -> None:
@@ -357,6 +432,32 @@ def push(ticket: Ticket) -> None:
     git("push", "-u", "origin", branch)
 
 
+def clear_old_branch(ticket: Ticket) -> None:
+    """Delete the ticket's branch left by an earlier run (e.g. a blocked one) to start fresh.
+
+    Refuses if that branch still has an open pull request: deleting it would close the PR.
+    """
+    branch = ticket.branch
+    if not branch.startswith("agent/"):
+        raise LoopError(f"Refusing to delete '{branch}': not an agent/ branch.")
+    ref = f"refs/heads/{branch}"
+    local = run(["git", "rev-parse", "--verify", "--quiet", ref], check=False).returncode == 0
+    remote = bool(git("ls-remote", "--heads", "origin", branch))
+    if not (local or remote):
+        return
+    if remote:
+        prs = json.loads(gh("pr", "list", "--head", branch, "--state", "open", "--json", "number"))
+        if prs:
+            raise LoopError(
+                f"Branch '{branch}' still has an open pull request (#{prs[0]['number']}). "
+                "Merge or close it before running this ticket again."
+            )
+        git("push", "origin", "--delete", branch)
+    if local:
+        git("branch", "-D", branch)
+    say(f"  - deleted the branch '{branch}' left by an earlier run")
+
+
 def block(ticket: Ticket, reason: str, details: str, runs: list[AgentRun]) -> None:
     """Stop work on a ticket: push its branch, explain why on the issue, label it 'blocked'."""
     say(f"  ! BLOCKED: {reason}")
@@ -368,7 +469,7 @@ def block(ticket: Ticket, reason: str, details: str, runs: list[AgentRun]) -> No
             pushed = True
     except LoopError as err:
         details += f"\n\n(Could not push the branch: {err})"
-    sessions = "\n".join(f"- {r.role}: `claude --resume {r.name}`" for r in runs) or "- none"
+    sessions = "\n".join(f"- {r.role}: {r.resume_hint()}" for r in runs) or "- none"
     body = (
         f"**Agent loop: blocked** - {reason}\n\n"
         f"Branch: `{ticket.branch}`" + (" (pushed)" if pushed else " (local only)") + "\n\n"
@@ -390,11 +491,20 @@ def block(ticket: Ticket, reason: str, details: str, runs: list[AgentRun]) -> No
         git("switch", BASE, check=False)
 
 
-def open_pr(ticket: Ticket, impl: AgentRun, verdict: AgentRun, runs: list[AgentRun]) -> str:
+def open_pr(
+    ticket: Ticket, impl: AgentRun, verdict: AgentRun, tutor: AgentRun, runs: list[AgentRun]
+) -> str:
     """Open the pull request for a finished ticket and label the issue 'needs-review'."""
     _, summary = parse_label(impl.text, "STATUS")
     _, reason = parse_label(verdict.text, "VERDICT")
-    sessions = "\n".join(f"- {r.role}: `claude --resume {r.name}`" for r in runs)
+    sessions = "\n".join(f"- {r.role}: {r.resume_hint()}" for r in runs)
+    if has_walkthrough(ticket):
+        learning = f"- Walkthrough: {walkthrough_path(ticket)}"
+    else:
+        learning = (
+            "- ⚠ **Walkthrough missing**: the tutor could not write it. Its last message:\n\n"
+            f"```\n{tutor.text.strip()[-3000:]}\n```"
+        )
     body = (
         f"Closes #{ticket.number}\n\n"
         f"## What changed\n{summary}\n\n"
@@ -403,7 +513,7 @@ def open_pr(ticket: Ticket, impl: AgentRun, verdict: AgentRun, runs: list[AgentR
         f"- [x] Verifier verdict: PASS - {reason}\n\n"
         f"<details><summary>Full verifier report</summary>\n\n```\n{verdict.text.strip()}\n```\n"
         f"</details>\n\n"
-        f"## Learning material\n- Walkthrough: learning/issue-{ticket.number}.md\n\n"
+        f"## Learning material\n{learning}\n\n"
         f"## Agent sessions\n{sessions}\n\n"
         f"## Human review\n- [ ] Walkthrough read\n- [ ] Diff read and understood\n"
     )
@@ -443,6 +553,7 @@ def process(ticket: Ticket) -> None:
     allowed = ticket.files_allowed
     if not allowed:
         raise LoopError("The ticket has no 'Files allowed' list.")
+    clear_old_branch(ticket)
 
     gh(
         "issue",
@@ -471,7 +582,8 @@ def process(ticket: Ticket) -> None:
         )
         runs.append(impl)
         status, status_why = parse_label(impl.text, "STATUS")
-        say(f"    STATUS: {status} - {status_why}")
+        if status == "MISSING":  # otherwise the "final:" line above already shows it
+            say(f"    ! {status_why}")
         if status == "BLOCKED":
             block(ticket, f"implementer is blocked: {status_why}", impl.text, runs)
             return
@@ -481,7 +593,8 @@ def process(ticket: Ticket) -> None:
         runs.append(verdict)
         commit_leftovers(ticket, "verifier")
         label, verdict_why = parse_label(verdict.text, "VERDICT")
-        say(f"    VERDICT: {label} - {verdict_why}")
+        if label == "MISSING":
+            say(f"    ! {verdict_why}")
         if label == "BLOCKED":
             block(ticket, f"verifier needs a human decision: {verdict_why}", verdict.text, runs)
             return
@@ -513,15 +626,24 @@ def process(ticket: Ticket) -> None:
         block(ticket, f"still failing after {MAX_ATTEMPTS} attempts", feedback, runs)
         return
 
-    tutor = run_agent(
-        "tutor",
-        ticket,
-        render("tutor.md", ticket),
-        READ_TOOLS + COMMIT_TOOLS + ["Edit(learning/**)", "Bash(python -c *)"],
-        1,
-    )
-    runs.append(tutor)
-    commit_leftovers(ticket, "tutor")
+    (ROOT / "learning" / "scratch").mkdir(parents=True, exist_ok=True)
+    tutor_feedback = "none"
+    for attempt in range(1, TUTOR_ATTEMPTS + 1):
+        prompt = render("tutor.md", ticket, FEEDBACK=tutor_feedback)
+        tutor = run_agent("tutor", ticket, prompt, TUTOR_TOOLS, attempt)
+        runs.append(tutor)
+        commit_leftovers(ticket, "tutor")
+        if has_walkthrough(ticket):
+            break
+        say(f"    walkthrough missing: {walkthrough_path(ticket)} was not committed")
+        tutor_feedback = "\n\n".join(
+            part
+            for part in [
+                tutor.error and f"Your previous run had a problem: {tutor.error}",
+                tutor.text.strip() or "(no final message)",
+            ]
+            if part
+        )
     extra = scope_violations(ticket)
     if extra:
         block(
@@ -530,12 +652,23 @@ def process(ticket: Ticket) -> None:
         return
 
     push(ticket)
-    url = open_pr(ticket, impl, verdict, runs)
+    url = open_pr(ticket, impl, verdict, tutor, runs)
+    if not has_walkthrough(ticket):
+        say("  ! the PR says the walkthrough is missing")
     git("switch", BASE)
     say(f"  + PR ready for review: {url}")
 
 
 # ---------------------------------------------------------------- main
+
+
+def enable_hooks() -> None:
+    """Make git use the project's hooks (they strip AI attribution lines from commits)."""
+    if not (ROOT / HOOKS_DIR).is_dir():
+        return
+    if git("config", "--get", "core.hooksPath", check=False) != HOOKS_DIR:
+        git("config", "core.hooksPath", HOOKS_DIR)
+        say(f"Turned on the project's git hooks (core.hooksPath = {HOOKS_DIR}).")
 
 
 def preflight() -> None:
@@ -544,6 +677,7 @@ def preflight() -> None:
         if not shutil.which(tool):
             raise LoopError(f"`{tool}` was not found on PATH.")
     find_claude()
+    enable_hooks()
     if current_branch() != BASE:
         raise LoopError(f"Switch to '{BASE}' first (you are on '{current_branch()}').")
     if git("status", "--porcelain"):
@@ -602,7 +736,8 @@ def main() -> int:
             try:
                 process(ticket)
             except LoopError as err:
-                block(ticket, "loop error", str(err), [])
+                reason = (first_lines(str(err), 1, 150) or ["unknown"])[0]
+                block(ticket, f"loop error - {reason}", str(err), [])
             done += 1
         if done == 0:
             say("Nothing to do: no agent-ready ticket with all dependencies closed.")

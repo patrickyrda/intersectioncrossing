@@ -9,6 +9,7 @@ Methods: FCFS (baseline) and a Genetic Algorithm. Simulation: SUMO via TraCI.
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install -e . -r requirements-dev.txt
+git config core.hooksPath .githooks   # strips AI attribution lines from commit messages
 ```
 
 ## Check everything works

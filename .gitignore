@@ -231,3 +231,6 @@ sumo_output/
 
 # Agent loop logs (full transcripts of each agent run)
 logs/
+
+# Tutor scratch scripts (the walkthrough shows them)
+learning/scratch/

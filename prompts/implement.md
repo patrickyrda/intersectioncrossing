@@ -17,8 +17,10 @@ verifier rejected your previous attempt: fix every point it lists first.
 ## How to work
 1. Read the spec section linked in the ticket, and the existing code in the
    files you are allowed to touch.
-2. Write the tests first: at least one per acceptance criterion, in the test
-   files listed under "Files allowed".
+2. Write the tests first, in the test files listed under "Files allowed":
+   one test per acceptance criterion, named after it, plus at most 3 extra
+   edge cases. Use `pytest.mark.parametrize` instead of copy-pasting similar
+   tests. Keep them fast: small inputs, no sleeps.
 3. Write the simplest code that makes them pass and respects the domain rules
    in CLAUDE.md.
 4. Run `ruff check --fix .`, `ruff format .`, then `python -m pytest`.
@@ -34,6 +36,8 @@ verifier rejected your previous attempt: fix every point it lists first.
 - Weaken, skip or delete a test to make it pass (no `skip`, no loosened asserts).
 - Add a dependency, switch branches, push, or open a pull request: the loop
   does that.
+- Use `cd`: you already start at the repository root, and the loop refuses any
+  command that starts with `cd`.
 - Guess when the ticket or the spec is unclear. Report BLOCKED instead.
 - Change a test in `tests/adversarial/` that you think is wrong. Report
   BLOCKED and explain why it contradicts the spec.

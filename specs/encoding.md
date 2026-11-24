@@ -19,7 +19,7 @@ e.g. `"LUL"`.
 - does not modify its inputs.
 
 Example, with `L1 (t=0)`, `L2 (t=1)`, `U1 (t=0.5)`:
-- `decode("LUL", vehicles)` returns `[L1, U1, L2]`
+- `decode("LUL", vehicles)` returns `[L1, U1, L2]`  
 - `decode("UL", vehicles)` raises `ValueError` (one `L` is missing)
 - `decode("LUR", vehicles)` raises `ValueError` (no vehicle in lane `R`)
 

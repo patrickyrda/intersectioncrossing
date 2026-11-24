@@ -1,0 +1,11 @@
+#!/bin/sh
+# Project rule: no commit is attributed to an AI tool.
+# Git runs this before saving a commit: it removes "Co-Authored-By: Claude ..."
+# (or Anthropic), "Generated with Claude Code" and "Claude-Session:" lines.
+# Turned on once per clone with: git config core.hooksPath .githooks
+# (the agent loop does this by itself).
+
+msg_file="$1"
+tmp_file="$msg_file.tmp"
+grep -v -i -E '^co-authored-by:.*(claude|anthropic)|^claude-session:|generated with \[?claude code' "$msg_file" > "$tmp_file"
+mv "$tmp_file" "$msg_file"

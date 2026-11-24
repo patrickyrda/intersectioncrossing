@@ -23,7 +23,7 @@ If a spec is unclear or missing, stop and say so in your output. Never guess.
 - `results/` - experiment results as CSV (committed)
 - `sumo_output/` - raw SUMO output (ignored by git)
 - `learning/` - one walkthrough per ticket (`learning/issue-<n>.md`), written by the tutor
-- `report/` - project report; only the report agent edits it
+- `report/` - project report, written by the team; the loop's agents never edit it
 
 ## Domain rules (never break these)
 - A solution is a sequence of lane labels, e.g. `"LRUDLL"`. The k-th occurrence
@@ -62,7 +62,7 @@ If a spec is unclear or missing, stop and say so in your output. Never guess.
   If another file must change, stop and explain why.
 - Never push to `main`, never merge, never force-push, never rewrite history.
 - Never edit `specs/`, never edit the verifier's tests.
-- Never edit `report/` unless you are the report agent.
+- Agents run by the loop never edit `report/`.
 - Commit messages: `T01: short description (#<issue number>)`.
 - Never add `Co-Authored-By` lines, "Generated with Claude Code" or session links
   to commits or pull requests.
