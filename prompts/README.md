@@ -10,6 +10,7 @@ reasoning. The loop replaces the placeholders before sending a prompt.
 | `{{ISSUE_TITLE}}` | its title, e.g. `[T01] Encoding and decode` |
 | `{{ISSUE_BODY}}` | its full text (goal, spec, acceptance criteria, files allowed...) |
 | `{{BASE}}` | the branch to compare with, normally `main` |
+| `{{WALKTHROUGH}}` | the tutor's file, named after the ticket, e.g. `learning/T02-encode-and-decode-passing-orders.md` |
 | `{{FEEDBACK}}` | implementer: what went wrong in its last attempt (verifier report, test output...); tutor: its last final message if the walkthrough was missing; otherwise `none` |
 
 | Prompt | Role | May write |

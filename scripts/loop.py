@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -33,6 +34,8 @@ BASE = "main"
 MAX_ATTEMPTS = 3
 TUTOR_ATTEMPTS = 2
 HOOKS_DIR = ".githooks"
+GH_RETRY_DELAYS = (3, 10)  # seconds to wait before retry 1 and retry 2 when GitHub is down
+GH_DOWN = re.compile(r"HTTP 50[234]")  # 502 Bad Gateway, 503 Unavailable, 504 Timeout
 
 # Model per role: None = your default model. Aliases: "sonnet", "opus", "haiku".
 MODELS: dict[str, str | None] = {"implementer": None, "verifier": None, "tutor": "sonnet"}
@@ -98,8 +101,20 @@ def git(*args: str, check: bool = True) -> str:
 
 
 def gh(*args: str, stdin: str | None = None) -> str:
-    """Run a GitHub CLI command (optionally feeding text on stdin) and return its output."""
-    return run(["gh", *args], stdin=stdin).stdout.strip()
+    """Run a GitHub CLI command (optionally feeding text on stdin) and return its output.
+
+    If GitHub itself is down (HTTP 502/503/504), wait and try again, up to
+    len(GH_RETRY_DELAYS) times. Any other error is raised right away.
+    """
+    for delay in (*GH_RETRY_DELAYS, None):  # None marks the last try
+        try:
+            return run(["gh", *args], stdin=stdin).stdout.strip()
+        except LoopError as err:
+            if delay is None or not GH_DOWN.search(str(err)):
+                raise
+            say(f"    GitHub is unavailable ({' '.join(args[:2])}), retrying in {delay}s...")
+            time.sleep(delay)
+    raise AssertionError("unreachable")  # the last try always returns or raises
 
 
 def current_branch() -> str:
@@ -134,15 +149,27 @@ class Ticket:
 
     @property
     def files_allowed(self) -> list[str]:
-        """The paths listed under '## Files allowed': the only files the implementer may edit."""
+        """The paths listed under '## Files allowed': the only files the implementer may edit.
+
+        A note after a path is ignored: '- tests/conftest.py (new helper)' gives
+        'tests/conftest.py'. Several paths on one line work too, with commas or backticks.
+        """
         files = []
         for line in self.section("Files allowed").splitlines():
             line = line.strip()
             if not line.startswith(("-", "*")):
                 continue
-            path = line.lstrip("-* ").strip().strip("`").replace("\\", "/").removeprefix("./")
-            if path and "..." not in path:
-                files.append(path)
+            item = line.lstrip("-* ")
+            quoted = re.findall(r"`([^`]+)`", item)
+            if quoted:  # `backticked` paths: take exactly those
+                candidates = quoted
+            else:  # drop a trailing note (" (", " -", " —", " #"), then split on commas
+                item = re.split(r"\s+(?:\(|-|—|#)", item, maxsplit=1)[0]
+                candidates = item.split(",")
+            for raw in candidates:
+                path = raw.strip().replace("\\", "/").removeprefix("./")
+                if path and "..." not in path:  # skip the template's "src/aim/..." placeholder
+                    files.append(path)
         return files
 
     @property
@@ -151,11 +178,29 @@ class Ticket:
         return [int(n) for n in re.findall(r"#(\d+)", self.section("Depends on"))]
 
     @property
-    def branch(self) -> str:
-        """The branch name for this ticket, e.g. 'agent/12-encoding-and-decode'."""
+    def slug(self) -> str:
+        """The title without its [Tnn] tag, as a short file-safe name, e.g. 'encode-and-decode'."""
         title = re.sub(r"^\[T\d+\]\s*", "", self.title)
         slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:40].strip("-")
-        return f"agent/{self.number}-{slug or 'ticket'}"
+        return slug or "ticket"
+
+    @property
+    def t_number(self) -> str | None:
+        """The ticket's T-number from its title, e.g. 'T02' for '[T02] Encode ...', else None."""
+        m = re.match(r"\s*\[(T\d+)\]", self.title)
+        return m.group(1) if m else None
+
+    @property
+    def branch(self) -> str:
+        """The branch name for this ticket, e.g. 'agent/12-encoding-and-decode'."""
+        return f"agent/{self.number}-{self.slug}"
+
+    @property
+    def walkthrough(self) -> str:
+        """Where the tutor writes the walkthrough: 'learning/T02-encode-and-decode.md',
+        or 'learning/encode-and-decode.md' when the title has no [Tnn] tag."""
+        prefix = f"{self.t_number}-" if self.t_number else ""
+        return f"learning/{prefix}{self.slug}.md"
 
 
 def load_ticket(number: int) -> Ticket:
@@ -203,6 +248,7 @@ def render(prompt_file: str, ticket: Ticket, **extra: str) -> str:
         "ISSUE_TITLE": ticket.title,
         "ISSUE_BODY": ticket.body.strip(),
         "BASE": BASE,
+        "WALKTHROUGH": ticket.walkthrough,
         **extra,
     }
     for key, value in values.items():
@@ -384,15 +430,10 @@ def scope_violations(ticket: Ticket) -> list[str]:
     ]
 
 
-def walkthrough_path(ticket: Ticket) -> str:
-    """Where the tutor must write this ticket's walkthrough."""
-    return f"learning/issue-{ticket.number}.md"
-
-
 def has_walkthrough(ticket: Ticket) -> bool:
     """True if this branch has committed the ticket's walkthrough."""
     changed = git("diff", "--name-only", f"{BASE}...HEAD").splitlines()
-    return walkthrough_path(ticket) in changed
+    return ticket.walkthrough in changed
 
 
 def revert_out_of_scope(ticket: Ticket, files: list[str]) -> None:
@@ -499,7 +540,7 @@ def open_pr(
     _, reason = parse_label(verdict.text, "VERDICT")
     sessions = "\n".join(f"- {r.role}: {r.resume_hint()}" for r in runs)
     if has_walkthrough(ticket):
-        learning = f"- Walkthrough: {walkthrough_path(ticket)}"
+        learning = f"- Walkthrough: {ticket.walkthrough}"
     else:
         learning = (
             "- ⚠ **Walkthrough missing**: the tutor could not write it. Its last message:\n\n"
@@ -635,7 +676,7 @@ def process(ticket: Ticket) -> None:
         commit_leftovers(ticket, "tutor")
         if has_walkthrough(ticket):
             break
-        say(f"    walkthrough missing: {walkthrough_path(ticket)} was not committed")
+        say(f"    walkthrough missing: {ticket.walkthrough} was not committed")
         tutor_feedback = "\n\n".join(
             part
             for part in [
@@ -708,6 +749,7 @@ def main() -> int:
                 deps = open_dependencies(t, open_numbers)
                 say(f"#{t.number} {t.title}")
                 say(f"  branch:        {t.branch}")
+                say(f"  walkthrough:   {t.walkthrough}")
                 say(f"  files allowed: {', '.join(t.files_allowed) or 'NONE (would be refused)'}")
                 say(
                     f"  depends on:    {t.depends_on or 'none'}"
@@ -736,7 +778,8 @@ def main() -> int:
             try:
                 process(ticket)
             except LoopError as err:
-                reason = (first_lines(str(err), 1, 150) or ["unknown"])[0]
+                # First two lines: the failing command, then what it answered (e.g. HTTP 503).
+                reason = " ".join(first_lines(str(err), 2, 150)[:2]) or "unknown"
                 block(ticket, f"loop error - {reason}", str(err), [])
             done += 1
         if done == 0:

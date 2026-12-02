@@ -22,7 +22,7 @@ If a spec is unclear or missing, stop and say so in your output. Never guess.
 - `scripts/` - helper scripts, including the agent loop
 - `results/` - experiment results as CSV (committed)
 - `sumo_output/` - raw SUMO output (ignored by git)
-- `learning/` - one walkthrough per ticket (`learning/issue-<n>.md`), written by the tutor
+- `learning/` - one walkthrough per ticket (`learning/T<nn>-<ticket-title>.md`, e.g. `learning/T02-encode-and-decode-passing-orders.md`), written by the tutor
 - `report/` - project report, written by the team; the loop's agents never edit it
 
 ## Domain rules (never break these)

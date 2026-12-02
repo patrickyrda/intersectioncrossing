@@ -35,7 +35,9 @@ several tickets, in order, with their dependencies, and draft only the first one
   - Include at least one edge case and the domain rules from CLAUDE.md that apply
     (no overtaking, label counts kept...).
   - Always end with `` `pytest` passes `` and `` `ruff check .` passes ``.
-- **Files allowed:** exact paths: the module and its test file.
+- **Files allowed:** exact paths, one per line, nothing else on the line (put any
+  note in the Goal), e.g. `- src/aim/encoding.py`. The loop turns each line into
+  a write permission for the implementer.
 - **Out of scope:** what the agent must not do yet.
 - **Depends on:** `#<issue>` or `none`.
 

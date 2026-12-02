@@ -7,7 +7,7 @@ Closes #
 - [ ] Verifier verdict: PASS
 
 ## Learning material
-- Walkthrough: learning/issue-XX.md
+- Walkthrough: learning/T<nn>-<ticket-title>.md
 
 ## Human review
 - [ ] Walkthrough read

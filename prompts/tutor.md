@@ -13,13 +13,13 @@ Issue #{{ISSUE_NUMBER}}: {{ISSUE_TITLE}}
 {{FEEDBACK}}
 
 If this says `none`, this is the first attempt. Otherwise your previous run did
-not commit `learning/issue-{{ISSUE_NUMBER}}.md`, and its final message is above:
+not commit `{{WALKTHROUGH}}`, and its final message is above:
 fix what stopped it and write the file this time.
 
 ## What changed
 Read it with `git diff {{BASE}}...HEAD`.
 
-## Produce one file: `learning/issue-{{ISSUE_NUMBER}}.md`, with three sections
+## Produce one file: `{{WALKTHROUGH}}`, with three sections
 
 ### 1. Description
 At most 5 sentences: what this code does and why the project needs it.
@@ -48,7 +48,7 @@ Get every value by running the real code; never guess:
 
 Nothing else: no extra sections. Plain English.
 
-Then commit: `git add learning/issue-{{ISSUE_NUMBER}}.md`, then
+Then commit: `git add {{WALKTHROUGH}}`, then
 `git commit -m "Walkthrough for #{{ISSUE_NUMBER}}"`.
 
 ## Never
@@ -58,5 +58,5 @@ Then commit: `git add learning/issue-{{ISSUE_NUMBER}}.md`, then
 - Describe behaviour the code does not have.
 
 ## Final message
-FILES: learning/issue-{{ISSUE_NUMBER}}.md
+FILES: {{WALKTHROUGH}}
 (If you could not write it: `FILES: none - <why, in one line>`.)
