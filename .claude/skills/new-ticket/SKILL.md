@@ -28,13 +28,19 @@ several tickets, in order, with their dependencies, and draft only the first one
 - **Spec:** the exact section, e.g. `specs/encoding.md#decode`. If no spec covers
   the task, write `MISSING` and warn the user: the spec must be written before the
   ticket is marked `agent-ready`.
-- **Acceptance criteria:** each one starts with `Test:` and is checkable by pytest
-  with a concrete input and expected output.
-  - Good: `Test: decode("LRL", cars) returns L1, R1, L2`
+- **Acceptance criteria:** **3 to 6 criteria**, plus the two final lines. Each one
+  starts with `Test:` and is checkable by pytest with a concrete input and
+  expected output. Each criterion becomes one test, so keep only what matters.
+  - Take them from the spec: its worked examples and its main rules, one
+    criterion each. Do not restate every detail of the spec: the agent reads it.
+  - Good: `Test: decode("LUL", cars) returns L1, U1, L2`
   - Bad: `Test: decode works correctly`
-  - Include at least one edge case and the domain rules from CLAUDE.md that apply
-    (no overtaking, label counts kept...).
-  - Always end with `` `pytest` passes `` and `` `ruff check .` passes ``.
+  - Merge criteria that check the same behaviour, e.g. several invalid inputs
+    become one: `Test: an invalid code (missing, extra or unknown label) raises ValueError`.
+  - At most 1 or 2 edge cases (the most important, e.g. empty input). Other edge
+    cases are the verifier's job.
+  - Always end with `` `pytest` passes `` and `` `ruff check .` passes `` (not
+    counted in the 3 to 6).
 - **Files allowed:** exact paths, one per line, nothing else on the line (put any
   note in the Goal), e.g. `- src/aim/encoding.py`. The loop turns each line into
   a write permission for the implementer.
