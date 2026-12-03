@@ -26,15 +26,15 @@
 | `lane` | `str` | lane label | one of `LANES` |
 | `movement` | `str` | where the vehicle goes | `"straight"` only, at stage 1 |
 | `arrival_time` | `float` | seconds: earliest time it could enter the conflict zone if no other vehicle were in its way (free flow) | finite and `>= 0` (`nan` and `inf` are invalid) |
-| `crossing_time` | `float` | seconds: how long it occupies the conflict zone | finite and `> 0` (`nan` and `inf` are invalid) |
+| `crossing_time` | `float` | seconds: minimum time between this car entering the conflict zone and the next car of its lane entering (see [fitness.md](fitness.md#the-two-times)) | finite and `> 0` (`nan` and `inf` are invalid) |
 
 - An invalid value raises `ValueError` when the vehicle is created
   (in `__post_init__`), with a message that names the field.
 - Times are in seconds.
 - `arrival_time` does not include waiting in a queue. The actual entry time
-  (`max(arrival_time, moment the zone is free)`) and the waiting time
+  (`max(arrival_time, moment it may enter)`) and the waiting time
   (`entry time - arrival_time`) come from the passing order: they are computed
-  by the fitness (spec to come), never stored in the vehicle.
+  by the fitness ([fitness.md](fitness.md)), never stored in the vehicle.
 - Vehicles are immutable: optimizers never modify them.
 
 Example:
@@ -60,7 +60,7 @@ never has an earlier `arrival_time` than the car ahead of it. Whatever creates
 vehicles (the batch generator, the SUMO interface) must guarantee it, for
 example by raising a car's `arrival_time` to at least that of the car ahead.
 
-Illustration: 10 cars queue in lane `L`, each occupying the conflict zone for
-2 s. The 10th car may have `arrival_time = 9.0`, but the 9 cars ahead keep the
-zone busy until at least t = 18 s, so it enters at 18 s or later. Its waiting
+Illustration: 10 cars queue in lane `L`, each with `crossing_time = 2` s. The
+10th car may have `arrival_time = 9.0`, but the 9 cars ahead enter at least 2 s
+apart, so it enters at t = 18 s or later. Its waiting
 time comes from the passing order, not from its `arrival_time`.
