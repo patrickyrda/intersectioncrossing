@@ -2,7 +2,7 @@
 
 Searches for the passing order with the lowest fitness (by default the clearing
 time, see [fitness.md](fitness.md)). Stage 1 only. Its results also become the
-training data of the Seq2Seq model (see `dataset.md`, planned).
+training data of the Seq2Seq model (see [dataset.md](dataset.md)).
 
 Code is split in three files, one ticket each:
 `src/aim/crossover.py`, `src/aim/mutation.py`, `src/aim/ga.py`.
@@ -113,7 +113,7 @@ field (in `__post_init__`):
 | `stop_reason` | `str` | `"generations"`, `"patience"`, `"time_limit"` or `"single_solution"` |
 
 The GA only returns data. It never writes files and never stores the vehicles:
-whoever calls it already has them (see `dataset.md`, planned).
+whoever calls it already has them (see [dataset.md](dataset.md)).
 
 ### Algorithm
 `run_ga(vehicles: list[Vehicle], config: GAConfig | None = None, crossover=order_crossover, mutation=swap_mutation) -> GAResult`
@@ -160,8 +160,8 @@ generations pass without improvement).
   FCFS (FCFS is in the initial population and elitism keeps the best).
 - `history` never goes up, and its length is `generations_run + 1`.
 - Same vehicles, config and operators give the same result (except `runtime_s`).
-- With 6 cars or fewer, `best_fitness` equals the brute-force optimum (try every
-  valid code, see the `ga-testing` skill).
+- With 6 cars or fewer, `best_fitness` equals the brute-force optimum (see
+  [brute_force.md](brute_force.md)).
 - Every operator result keeps the label counts; `swap_mutation` changes exactly 2
   positions when there are 2 lanes or more.
 - `top_codes` has no duplicates, is in ranking order, and has at most `top_k`
@@ -173,8 +173,9 @@ generations pass without improvement).
 2. Mutation: `swap_mutation`. Files: `src/aim/mutation.py`,
    `tests/test_mutation.py`. Spec: `specs/ga.md#mutations`.
 3. Skeleton: `GAConfig`, `GAResult`, `run_ga`. Files: `src/aim/ga.py`,
-   `tests/test_ga.py`. Spec: `specs/ga.md#skeleton`. Depends on tickets 1 and 2
-   and on the fitness ticket that provides `evaluate`.
+   `tests/test_ga.py`. Spec: `specs/ga.md#skeleton`. Depends on tickets 1 and 2,
+   on the fitness ticket that provides `evaluate`, on FCFS (initial population)
+   and on brute force (its tests compare with the optimum).
 
 Tickets 1 and 2 are independent of each other.
 
