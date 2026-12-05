@@ -33,8 +33,8 @@ Whoever writes a spec (a person or an agent) follows these rules:
 - **KPIs:** if the spec produces or uses results (SUMO interface, controller,
   calibration, baselines, experiments, Seq2Seq evaluation), read
   [kpis.md](kpis.md) first. Use the KPI names and units defined there, and make
-  sure the raw data each KPI needs is logged. A new KPI is added to `kpis.md`
-  first, then used.
+  sure the raw data each KPI needs is logged. A new or changed KPI goes into `kpis.md`
+    first, then is used.
 - **Write every decision down.** Agents only know what is in the repo: a choice
   made in a meeting or a chat goes into the spec.
 - **Parameters, not constants:** values that may change (times, rates, limits)
