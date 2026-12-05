@@ -12,6 +12,55 @@ e.g. `specs/encoding.md#decode`.
 | [ga.md](ga.md) | GA: representation, operator interface, basic crossover and mutation, skeleton (`GAConfig`, `run_ga`, `GAResult`) | ready |
 | [brute_force.md](brute_force.md) | Exact solver: `count_codes`, `brute_force` (tests the GA, labels small instances) | ready |
 | [dataset.md](dataset.md) | Random instances (`generate_batch`), one row per solved instance, the table and its JSONL file (pandas) | ready |
+| [kpis.md](kpis.md) | KPI names, definitions and units (model and SUMO), the raw data SUMO must log | reference (no ticket) |
 
-Planned, not written yet: `kpis.md`, `sumo.md`, then `seq2seq.md`.
-If a ticket needs one of these, report BLOCKED (spec missing).
+## Roadmap
+The big steps, in order, and their specs. A ticket is created only once its
+spec is written.
+
+| Step | What it adds | Specs |
+|---|---|---|
+| Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
+| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights` |
+| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `compatibility`; updates of `model`, `fitness`, `ga`, `sumo_network` |
+| Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
+| Seq2Seq | A model that predicts the GA's passing order directly. Can start as soon as the stage 1 dataset exists. | `seq2seq`, `seq2seq_eval` |
+| Experiments | The final runs, statistics and comparisons for the report | `experiments` |
+
+## Writing a new spec
+Whoever writes a spec (a person or an agent) follows these rules:
+- **One subject per spec**, and one module per concern in the code.
+- **KPIs:** if the spec produces or uses results (SUMO interface, controller,
+  calibration, baselines, experiments, Seq2Seq evaluation), read
+  [kpis.md](kpis.md) first. Use the KPI names and units defined there, and make
+  sure the raw data each KPI needs is logged. A new KPI is added to `kpis.md`
+  first, then used.
+- **Write every decision down.** Agents only know what is in the repo: a choice
+  made in a meeting or a chat goes into the spec.
+- **Parameters, not constants:** values that may change (times, rates, limits)
+  are parameters with a default, e.g. `switch_time: float = SWITCH_TIME`.
+- **Check every number.** Each value in an example is computed by running code
+  or by hand, never guessed. SUMO and TraCI names and options are checked in the
+  SUMO documentation or on a real run.
+- **Suggest fixes and improvements.** If a fix, a simplification or an
+  improvement seems coherent (in this spec, an existing spec or the roadmap),
+  present it to the team with its reason. Apply it only once the team agrees.
+
+### Template
+Sections in this order (skip one only if it does not apply):
+1. **Title and intro:** what the spec covers, the stage, and the specs it builds
+   on (with links).
+2. **One section per function or class:** its file (`src/aim/<module>.py`), the
+   exact signature with types and defaults, what it returns, and the steps it
+   follows.
+3. **Rules:** invalid inputs and the error raised (`ValueError` naming the
+   parameter), edge cases such as an empty input, and what it must not do (e.g.
+   modify its inputs).
+4. **Worked example:** a concrete input and the exact expected output, in a
+   table when it helps.
+5. **Properties (useful for tests):** statements true for any valid input.
+6. **Suggested tickets:** one module or a few related functions each (3 files or
+   fewer), with their files, the spec section and their dependencies.
+7. **Not in this spec:** what is left out, and which spec covers it.
+
+[fitness.md](fitness.md) is a good example to copy.
