@@ -1,11 +1,20 @@
-"""Tests for aim.fitness.schedule (specs/fitness.md#schedule)."""
+"""Tests for aim.fitness (specs/fitness.md)."""
 
+import itertools
 import random
 
 import pytest
 
 from aim.encoding import decode
-from aim.fitness import SWITCH_TIME, Passage, schedule
+from aim.fitness import (
+    OBJECTIVES,
+    SWITCH_TIME,
+    Passage,
+    average_waiting_time,
+    clearing_time,
+    evaluate,
+    schedule,
+)
 from aim.model import Vehicle
 
 
@@ -108,3 +117,98 @@ def test_schedule_properties_on_random_batches(seed: int) -> None:
     assert result[-1].release_time >= sum(v.crossing_time for v in order) - 1e-9
     larger = schedule(order, switch + 1.0)
     assert larger[-1].release_time >= result[-1].release_time - 1e-9
+
+
+def test_objectives_constant() -> None:
+    """OBJECTIVES lists the two supported objective names."""
+    assert OBJECTIVES == ("clearing_time", "average_waiting_time")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("LUL", 8.0), ("LLU", 7.0), ("ULL", 7.5)],
+)
+def test_evaluate_clearing_time_examples(code: str, expected: float) -> None:
+    """Spec examples for clearing_time on LUL, LLU and ULL."""
+    vehicles = [L1, L2, U1]
+    assert evaluate(code, vehicles, switch_time=1.0) == pytest.approx(expected)
+    assert evaluate(code, vehicles) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [("LUL", 2.5), ("LLU", 5.5 / 3), ("ULL", 8.0 / 3)],
+)
+def test_evaluate_average_waiting_time_examples(code: str, expected: float) -> None:
+    """Spec examples for average_waiting_time on LUL, LLU and ULL."""
+    vehicles = [L1, L2, U1]
+    assert evaluate(
+        code, vehicles, objective="average_waiting_time", switch_time=1.0
+    ) == pytest.approx(expected)
+
+
+def test_objectives_empty() -> None:
+    """Empty passages and empty evaluate inputs return 0.0."""
+    assert clearing_time([]) == 0.0
+    assert average_waiting_time([]) == 0.0
+    assert evaluate("", [], objective="clearing_time") == 0.0
+    assert evaluate("", [], objective="average_waiting_time") == 0.0
+
+
+@pytest.mark.parametrize("bad_objective", ["unknown", "", "CLEARING_TIME"])
+def test_evaluate_rejects_unknown_objective(bad_objective: str) -> None:
+    """An objective not in OBJECTIVES raises ValueError naming objective."""
+    with pytest.raises(ValueError, match="objective"):
+        evaluate("LUL", [L1, L2, U1], objective=bad_objective)
+    with pytest.raises(ValueError, match="objective"):
+        evaluate("", [], objective=bad_objective)
+
+
+@pytest.mark.parametrize("bad_code", ["UL", "LULL", "LUR", "LUU", ""])
+def test_evaluate_rejects_invalid_code(bad_code: str) -> None:
+    """An invalid code raises ValueError from decode."""
+    with pytest.raises(ValueError):
+        evaluate(bad_code, [L1, L2, U1])
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_evaluate_clearing_time_lower_bound_random(seed: int) -> None:
+    """Clearing time is always at least the sum of crossing times on random batches."""
+    rng = random.Random(seed)
+    cars, code = random_batch(rng)
+    snapshot = cars[:]
+    total_crossing = sum(v.crossing_time for v in cars)
+    assert evaluate(code, cars) >= total_crossing - 1e-9
+    assert cars == snapshot
+
+
+def test_evaluate_all_orders_small_batch_and_zero_switch_invariance() -> None:
+    """All valid orders satisfy the crossing-time bound and tie when switch_time=0 at t=0."""
+    small = [
+        car("L1", 0.0, 1.5),
+        car("L2", 1.0, 2.0),
+        car("U1", 0.5, 2.5),
+        car("U2", 1.5, 1.0),
+    ]
+    codes = sorted({"".join(p) for p in itertools.permutations("LLUU")})
+    total_crossing = sum(v.crossing_time for v in small)
+    for code in codes:
+        assert evaluate(code, small, switch_time=1.0) >= total_crossing - 1e-9
+
+    at_zero = [
+        car("L1", 0.0, 1.5),
+        car("L2", 0.0, 2.0),
+        car("U1", 0.0, 2.5),
+        car("U2", 0.0, 1.0),
+    ]
+    for code in codes:
+        assert evaluate(code, at_zero, switch_time=0.0) == pytest.approx(total_crossing)
+
+
+def test_evaluate_single_lane_independent_of_switch_time() -> None:
+    """With vehicles from one lane only, switch_time does not affect either objective."""
+    cars = [car("L1", 0.0, 2.0), car("L2", 1.0, 1.5), car("L3", 3.0, 2.5)]
+    for objective in OBJECTIVES:
+        assert evaluate("LLL", cars, objective=objective, switch_time=0.0) == pytest.approx(
+            evaluate("LLL", cars, objective=objective, switch_time=5.0)
+        )
