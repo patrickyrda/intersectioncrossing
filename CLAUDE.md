@@ -39,6 +39,7 @@ If a spec is unclear or missing, stop and say so in your output. Never guess.
 - Optimizers (FCFS, GA) never import SUMO or TraCI: they only work on
   Python `Vehicle` objects. Only `sumo_env` talks to SUMO.
 - Every random function takes a seed or a `random.Random`; tests use fixed seeds.
+- Do not use recursion; use loops.
 
 ## Coding conventions
 - Python 3.11+. Standard library first; numpy is allowed. Ask before adding any
