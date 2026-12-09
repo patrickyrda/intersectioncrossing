@@ -25,8 +25,10 @@ Read it with `git diff {{BASE}}...HEAD`.
 At most 5 sentences: what this code does and why the project needs it.
 
 ### 2. Call flow
-A Mermaid diagram (in a ```mermaid block) showing which function calls which,
-with the main inputs and outputs on the arrows.
+A Mermaid `sequenceDiagram` (in a ```mermaid block) of the main function: calls
+in time order, returns as dashed arrows, loops (`loop`) and error branches
+(`alt`) shown. Main inputs and outputs on the arrows. Keep it readable: one
+participant per function, at most 6, and skip trivial helpers.
 
 ### 3. Simulation
 Run the main function on a tiny input (3 to 5 cars) and show, step by step:
