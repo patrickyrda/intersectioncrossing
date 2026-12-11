@@ -52,6 +52,9 @@ Issue #{{ISSUE_NUMBER}}: {{ISSUE_TITLE}}
   if the fix is obvious: describe it.
 - Your tests must follow the spec. If the spec does not say what should
   happen, do not invent it: report it as a question.
+- Test the spec's lasting rules, never a temporary limit of this ticket
+  (something a later ticket is meant to change, like "no pandas yet"):
+  such a test would block that later ticket.
 - FAIL only for real problems: an unmet criterion, a failing test, a broken
   domain rule, a scope violation, or ruff errors. Never for style preferences.
 - BLOCKED when the spec is ambiguous and a human must decide.

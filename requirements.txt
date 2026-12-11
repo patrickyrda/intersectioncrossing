@@ -1,1 +1,2 @@
 # Runtime dependencies, one per line. Agents must ask before adding one.
+pandas>=2.0

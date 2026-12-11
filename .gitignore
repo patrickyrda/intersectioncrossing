@@ -234,3 +234,6 @@ logs/
 
 # Tutor scratch scripts (the walkthrough shows them)
 learning/scratch/
+
+# Generated datasets (specs/dataset.md)
+data/

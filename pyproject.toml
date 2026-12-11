@@ -7,7 +7,7 @@ name = "aim"
 version = "0.1.0"
 description = "Autonomous intersection management: passing-order optimization (AI50, UTBM)"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = ["pandas>=2.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

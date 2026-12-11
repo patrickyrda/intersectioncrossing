@@ -1,14 +1,11 @@
 """Adversarial tests for aim.dataset.make_record (specs/dataset.md#records)."""
 
-import ast
 import dataclasses
 import json
 import random
-from pathlib import Path
 
 import pytest
 
-import aim.dataset
 from aim.brute_force import brute_force
 from aim.dataset import make_record
 from aim.fitness import OBJECTIVES, evaluate
@@ -232,15 +229,3 @@ def test_row_is_plain_json_data(brute_force_max: int) -> None:
     """
     row = make_record(generate_batch(6, seed=8), 8, 0.2, 2.0, FAST, brute_force_max)
     assert json.loads(json.dumps(row)) == row
-
-
-def test_dataset_module_does_not_import_pandas() -> None:
-    """Risk: ``dataset.py`` imports pandas (forbidden by the ticket until the table ticket)."""
-    tree = ast.parse(Path(aim.dataset.__file__).read_text(encoding="utf-8"))
-    imported = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            imported.add(node.module.split(".")[0])
-    assert "pandas" not in imported
