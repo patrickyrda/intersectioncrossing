@@ -1,13 +1,16 @@
-"""Adversarial tests for aim.dataset.make_record (specs/dataset.md#records)."""
+"""Adversarial tests for aim.dataset (specs/dataset.md#records and #the-table)."""
 
 import dataclasses
 import json
 import random
+from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import pytest
 
 from aim.brute_force import brute_force
-from aim.dataset import make_record
+from aim.dataset import build_dataset, load_dataset, make_record, save_dataset
 from aim.fitness import OBJECTIVES, evaluate
 from aim.ga import GAConfig, run_ga
 from aim.generator import generate_batch
@@ -229,3 +232,150 @@ def test_row_is_plain_json_data(brute_force_max: int) -> None:
     """
     row = make_record(generate_batch(6, seed=8), 8, 0.2, 2.0, FAST, brute_force_max)
     assert json.loads(json.dumps(row)) == row
+
+
+# ---------------------------------------------------------------------------
+# The table: build_dataset, save_dataset, load_dataset (T12)
+# ---------------------------------------------------------------------------
+
+SMALL = GAConfig(pop_size=6, generations=5, patience=None)
+"""A small GA config so the table tests stay fast."""
+
+WEAK = GAConfig(pop_size=2, generations=0, tournament_size=1, elite=0)
+"""A GA that often misses the optimum, so ``ga_is_optimal`` is sometimes ``False``."""
+
+
+def assert_loaded_equals_record(got: Any, want: Any) -> None:
+    """Assert a loaded value equals a ``make_record`` value, as the spec allows.
+
+    ``None`` may come back missing (checked with ``pandas.isna``); strings,
+    ints and booleans keep their type and value; floats stay floats, equal
+    within 1e-9; lists and dicts are compared item by item (keys in order).
+    """
+    stack = [(got, want)]
+    while stack:
+        got, want = stack.pop()
+        if want is None:
+            assert pd.isna(got)
+        elif isinstance(want, bool):
+            assert got is want
+        elif isinstance(want, int):
+            assert type(got) is int
+            assert got == want
+        elif isinstance(want, float):
+            assert isinstance(got, float)
+            assert got == pytest.approx(want, abs=1e-9)
+        elif isinstance(want, str):
+            assert isinstance(got, str)
+            assert got == want
+        elif isinstance(want, list):
+            assert isinstance(got, list)
+            assert len(got) == len(want)
+            stack.extend(zip(got, want, strict=True))
+        else:
+            assert isinstance(want, dict)
+            assert isinstance(got, dict)
+            assert list(got) == list(want)
+            stack.extend((got[key], want[key]) for key in want)
+
+
+def test_build_dataset_defaults_cycle_4_to_16_from_seed_0_and_solve_up_to_14() -> None:
+    """Risk: wrong defaults (``n_cars_range``, ``first_seed``, generator, ``brute_force_max``).
+
+    The author's tests always pass ``n_cars_range`` and ``first_seed`` and never
+    reach 14 cars, so a wrong default (e.g. ``(4, 15)``, seed 1, or a
+    ``brute_force_max`` of 8 or 16) would go unnoticed. Here only the GA config
+    is given: 14 rows must have sizes 4..16 then 4 again, seeds 0..13, and each
+    row must equal ``make_record`` on ``generate_batch(n, seed, 0.2, 2.0)`` with
+    ``brute_force_max=14`` (so 14 cars solved, 15 and 16 not).
+    """
+    df = build_dataset(14, ga_config=SMALL)
+
+    assert list(df["n_cars"]) == [*range(4, 17), 4]
+    assert list(df["seed"]) == list(range(14))
+    for row in df.drop(columns="runtime_s").to_dict(orient="records"):
+        n_cars, seed = row["n_cars"], row["seed"]
+        vehicles = generate_batch(n_cars, seed, 0.2, 2.0)
+        want = make_record(vehicles, seed, 0.2, 2.0, SMALL, brute_force_max=14)
+        want.pop("runtime_s")
+        assert list(row) == list(want)
+        for column, value in want.items():
+            if value is None:
+                assert pd.isna(row[column]), (n_cars, column)
+            else:
+                assert row[column] == value, (n_cars, column)
+        assert (want["optimal_code"] is None) is (n_cars > 14)
+
+
+@pytest.mark.parametrize(
+    ("n_instances", "n_cars_range", "brute_force_max", "flags"),
+    [
+        # Sizes 0..7 twice: a 0-car row (empty codes), 7-car rows unsolved,
+        # and the weak GA misses the optimum on some solved rows.
+        (16, (0, 7), 6, {True, False, None}),
+        # No row is solved: the optimal columns are missing in every row.
+        (4, (3, 4), 2, {None}),
+    ],
+)
+def test_round_trip_keeps_false_empty_strings_and_all_missing_columns(
+    tmp_path: Path,
+    n_instances: int,
+    n_cars_range: tuple[int, int],
+    brute_force_max: int,
+    flags: set[bool | None],
+) -> None:
+    """Risk: a value the author's round trip never meets is changed by save/load.
+
+    The author's round trip only has ``ga_is_optimal`` ``True`` or ``None``,
+    non-empty codes, and a mix of missing and present values in each column.
+    Here ``False`` must stay ``False`` (not missing, not 0), the empty codes
+    of a 0-car row must stay ``""`` (not missing), and a column that is
+    ``None`` in every row must come back missing. Stronger than the author's
+    check: the loaded rows are compared with fresh ``make_record`` results
+    (not with the in-memory table, which already turns ``None`` into NaN).
+    """
+    df = build_dataset(
+        n_instances,
+        n_cars_range=n_cars_range,
+        first_seed=20,
+        ga_config=WEAK,
+        brute_force_max=brute_force_max,
+    )
+    path = tmp_path / "data" / "round_trip.jsonl"
+    save_dataset(df, path)
+    loaded = load_dataset(path)
+
+    assert list(loaded.columns) == list(df.columns)
+    rows = loaded.to_dict(orient="records")
+    assert len(rows) == n_instances
+    low, high = n_cars_range
+    seen: set[bool | None] = set()
+    empty_codes = 0
+    for i, got in enumerate(rows):
+        seed = 20 + i
+        n_cars = low + i % (high - low + 1)
+        want = make_record(generate_batch(n_cars, seed), seed, 0.2, 2.0, WEAK, brute_force_max)
+        assert isinstance(got.pop("runtime_s"), float)
+        want.pop("runtime_s")
+        assert list(got) == list(want)
+        assert_loaded_equals_record(got, want)
+        seen.add(want["ga_is_optimal"])
+        empty_codes += want["fcfs_code"] == ""
+    assert seen == flags  # the risky values really were in the table
+    assert empty_codes == (2 if low == 0 else 0)
+
+
+def test_save_dataset_replaces_an_existing_file(tmp_path: Path) -> None:
+    """Risk: saving to an existing file appends to it instead of replacing it.
+
+    A dataset is often rebuilt under the same name; the spec's round trip
+    (same columns and rows) must hold for the last table saved, not mix in the
+    rows or columns of an older file.
+    """
+    path = tmp_path / "data" / "table.jsonl"
+    save_dataset(pd.DataFrame({"a": [1, 2, 3], "b": ["x", "y", "z"]}), path)
+    save_dataset(pd.DataFrame({"a": [7]}), path)
+
+    loaded = load_dataset(path)
+    assert list(loaded.columns) == ["a"]
+    assert loaded["a"].tolist() == [7]
