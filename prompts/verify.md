@@ -50,6 +50,8 @@ Issue #{{ISSUE_NUMBER}}: {{ISSUE_TITLE}}
 ## Rules
 - Never edit anything outside `tests/adversarial/`. Do not fix the code, even
   if the fix is obvious: describe it.
+- Don't create files other than your test file: you can't delete them, and
+  the loop commits whatever you leave.
 - Your tests must follow the spec. If the spec does not say what should
   happen, do not invent it: report it as a question.
 - Test the spec's lasting rules, never a temporary limit of this ticket
