@@ -1,8 +1,13 @@
-"""Tests for aim.dataset (specs/dataset.md#records)."""
+"""Tests for aim.dataset (specs/dataset.md#records and #the-table)."""
 
+import math
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
 import pytest
 
-from aim.dataset import make_record
+from aim.dataset import build_dataset, load_dataset, make_record, save_dataset
 from aim.encoding import decode
 from aim.fcfs import fcfs
 from aim.fitness import OBJECTIVES, evaluate
@@ -190,3 +195,146 @@ def test_make_record_is_reproducible() -> None:
     first.pop("runtime_s")
     second.pop("runtime_s")
     assert first == second
+
+
+SMALL = GAConfig(pop_size=6, generations=5, patience=None)
+"""A small GA config so the table tests stay fast."""
+
+
+def records_without_runtime(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """Return the table rows as plain dicts, without the measured ``runtime_s``."""
+    return df.drop(columns="runtime_s").to_dict(orient="records")
+
+
+def assert_same_value(got: Any, want: Any) -> None:
+    """Assert two nested values are equal: same types and keys, floats within 1e-9."""
+    stack = [(got, want)]
+    while stack:
+        got, want = stack.pop()
+        if isinstance(want, float):
+            assert isinstance(got, float)
+            assert got == pytest.approx(want, abs=1e-9)
+        elif isinstance(want, list):
+            assert isinstance(got, list)
+            assert len(got) == len(want)
+            stack.extend(zip(got, want, strict=True))
+        elif isinstance(want, dict):
+            assert isinstance(got, dict)
+            assert list(got) == list(want)
+            stack.extend((got[key], want[key]) for key in want)
+        else:
+            assert type(got) is type(want)
+            assert got == want
+
+
+def test_build_dataset_seeds_sizes_column_order_and_id() -> None:
+    """Six instances from seed 10 with sizes 4..6: seeds 10..15, sizes cycle, spec columns."""
+    df = build_dataset(6, n_cars_range=(4, 6), first_seed=10, ga_config=SMALL)
+    assert len(df) == 6
+    assert list(df["seed"]) == [10, 11, 12, 13, 14, 15]
+    assert list(df["n_cars"]) == [4, 5, 6, 4, 5, 6]
+    assert list(df.columns) == COLUMNS
+    assert df["id"].iloc[0] == "n4-s10"
+    assert list(df["id"]) == [f"n{n}-s{s}" for n, s in zip(df["n_cars"], df["seed"], strict=True)]
+    assert all(row["ga_config"]["seed"] == row["seed"] for row in df.to_dict(orient="records"))
+
+
+def test_build_dataset_is_reproducible_and_zero_instances_is_empty() -> None:
+    """Same arguments give equal tables (bar runtime_s); 0 instances give no row, same columns."""
+    first = build_dataset(4, n_cars_range=(3, 5), first_seed=2, ga_config=SMALL)
+    second = build_dataset(4, n_cars_range=(3, 5), first_seed=2, ga_config=SMALL)
+    assert records_without_runtime(first) == records_without_runtime(second)
+
+    empty = build_dataset(0, ga_config=SMALL)
+    assert len(empty) == 0
+    assert list(empty.columns) == COLUMNS
+
+
+@pytest.mark.parametrize(
+    ("n_instances", "n_cars_range", "name"),
+    [
+        (-1, (4, 16), "n_instances"),
+        (3, (-1, 4), "n_cars_range"),
+        (3, (5, 4), "n_cars_range"),
+        (0, (-1, 2), "n_cars_range"),  # checked even when no instance is built
+    ],
+)
+def test_build_dataset_invalid_arguments_raise_value_error_naming_them(
+    n_instances: int, n_cars_range: tuple[int, int], name: str
+) -> None:
+    """Negative n_instances, or n_cars_range with low < 0 or low > high, raise ValueError."""
+    with pytest.raises(ValueError, match=name):
+        build_dataset(n_instances, n_cars_range=n_cars_range, ga_config=SMALL)
+
+
+@pytest.mark.parametrize("as_str", [False, True])
+def test_save_dataset_creates_parent_folder_and_keeps_full_float_precision(
+    tmp_path: Path, as_str: bool
+) -> None:
+    """save_dataset creates missing folders; 3.141592653589793 and 2.0 come back unchanged."""
+    path = tmp_path / "data" / "nested" / "table.jsonl"
+    df = pd.DataFrame({"name": ["pi", "two"], "value": [math.pi, 2.0], "whole": [2.0, 4.0]})
+
+    save_dataset(df, str(path) if as_str else path)
+    assert path.is_file()
+    assert "3.141592653589793" in path.read_text(encoding="utf-8")
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2  # one line per row
+
+    loaded = load_dataset(str(path) if as_str else path)
+    assert list(loaded.columns) == ["name", "value", "whole"]
+    assert loaded["value"].iloc[0] == 3.141592653589793
+    assert loaded["whole"].dtype == float  # a column of 2.0 is not turned into ints
+    assert loaded["whole"].tolist() == [2.0, 4.0]
+
+
+def test_save_then_load_round_trip_keeps_columns_rows_and_values(tmp_path: Path) -> None:
+    """A built table survives save/load: values unchanged (floats to 1e-9), None is missing."""
+    # brute_force_max=4: the 4-car rows are solved, the 5-car rows have None columns.
+    df = build_dataset(4, n_cars_range=(4, 5), first_seed=3, ga_config=SMALL, brute_force_max=4)
+    path = tmp_path / "data" / "round_trip.jsonl"
+    save_dataset(df, path)
+    loaded = load_dataset(path)
+
+    assert list(loaded.columns) == list(df.columns)
+    assert len(loaded) == len(df)
+    missing = 0
+    for got_row, want_row in zip(
+        loaded.to_dict(orient="records"), df.to_dict(orient="records"), strict=True
+    ):
+        for column in COLUMNS:
+            got, want = got_row[column], want_row[column]
+            if want is None or (isinstance(want, float) and math.isnan(want)):
+                assert pd.isna(got), column
+                missing += 1
+            else:
+                assert_same_value(got, want)
+    assert missing == 2 * 3  # optimal_code, optimal_fitness, ga_is_optimal of two rows
+
+
+@pytest.mark.parametrize("n_cars_range", [(3, 3), (0, 2)])
+def test_build_dataset_rows_are_make_record_of_generate_batch(
+    n_cars_range: tuple[int, int],
+) -> None:
+    """Each row equals make_record on generate_batch with the given parameters passed through."""
+    df = build_dataset(
+        3,
+        n_cars_range=n_cars_range,
+        first_seed=7,
+        arrival_rate=0.3,
+        crossing_time=1.5,
+        ga_config=SMALL,
+        brute_force_max=2,
+    )
+    low, high = n_cars_range
+    for i, row in enumerate(records_without_runtime(df)):
+        seed = 7 + i
+        n_cars = low + i % (high - low + 1)
+        vehicles = generate_batch(n_cars, seed, 0.3, 1.5)
+        expected = make_record(vehicles, seed, 0.3, 1.5, SMALL, brute_force_max=2)
+        expected.pop("runtime_s")
+        assert list(row) == list(expected)
+        for column, want in expected.items():
+            if want is None:
+                assert pd.isna(row[column]), column
+            else:
+                assert row[column] == want, column
