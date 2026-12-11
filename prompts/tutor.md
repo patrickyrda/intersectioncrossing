@@ -37,11 +37,13 @@ Run the main function on a tiny input (3 to 5 cars) and show, step by step:
 - the final output.
 
 Get every value by running the real code; never guess:
-1. Write a short script to `learning/scratch/issue-{{ISSUE_NUMBER}}.py` that builds
-   the input, calls the code and prints every value you will show. The package
-   is installed, so `from aim.<module> import ...` works directly (no
+1. Write a short script with the Write tool to
+   `learning/scratch/issue-{{ISSUE_NUMBER}}.py` (the folder already exists) that
+   builds the input, calls the code and prints every value you will show. The
+   package is installed, so `from aim.<module> import ...` works directly (no
    `PYTHONPATH`, no `sys.path` changes).
-2. Run it with exactly: `python learning/scratch/issue-{{ISSUE_NUMBER}}.py`
+2. Run it with exactly `python learning/scratch/issue-{{ISSUE_NUMBER}}.py`, as
+   its own command: never chained with `&&` or `;`.
 3. If it fails, fix the script and run it again.
 4. In this section, show the script, the command and its output, so Patrick
    can run it himself.
