@@ -20,7 +20,8 @@ verifier rejected your previous attempt: fix every point it lists first.
 2. Write the tests first, in the test files listed under "Files allowed":
    one test per acceptance criterion, named after it, plus at most 3 extra
    edge cases. Use `pytest.mark.parametrize` instead of copy-pasting similar
-   tests. Keep them fast: small inputs, no sleeps. Give every test (and every
+   tests. Keep them fast: small inputs, no sleeps. Test behaviour, not
+   language features (frozen dataclasses, types). Give every test (and every
    helper function) a one-line docstring saying which criterion or behaviour it
    checks.
 3. Write the simplest code that makes them pass and respects the domain rules
