@@ -14,6 +14,7 @@ e.g. `specs/encoding.md#decode`.
 | [dataset.md](dataset.md) | Random instances (`generate_batch`), one row per solved instance, the table and its JSONL file (pandas) | ready |
 | [kpis.md](kpis.md) | KPI names, definitions and units (model and SUMO), the raw data SUMO must log | reference (no ticket) |
 | [sumo_network.md](sumo_network.md) | The stage-1 one-way crossing as SUMO network, route and config files, built by a script | ready |
+| [sumo_env.md](sumo_env.md) | TraCI wrapper: start/stop SUMO, read approaching cars as `Vehicle`s, hold/release/speed control, raw KPI observations | ready |
 
 ## Roadmap
 The big steps, in order, and their specs. A ticket is created only once its
@@ -22,7 +23,7 @@ spec is written.
 | Step | What it adds | Specs |
 |---|---|---|
 | Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
-| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network` (written), `sumo_env`, `controller`, `calibration`, `baseline_lights` |
+| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env` (written), `controller`, `calibration`, `baseline_lights` |
 | Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `compatibility`; updates of `model`, `fitness`, `ga`, `sumo_network` |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
 | Seq2Seq | A model that predicts the GA's passing order directly. Can start as soon as the stage 1 dataset exists. | `seq2seq`, `seq2seq_eval` |
