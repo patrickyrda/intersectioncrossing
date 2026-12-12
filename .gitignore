@@ -237,3 +237,6 @@ learning/scratch/
 
 # Generated datasets (specs/dataset.md)
 data/
+
+# Generated SUMO network, route and config files (specs/sumo_network.md)
+sumo/
