@@ -38,7 +38,7 @@ GH_RETRY_DELAYS = (3, 10)  # seconds to wait before retry 1 and retry 2 when Git
 GH_DOWN = re.compile(r"HTTP 50[234]")  # 502 Bad Gateway, 503 Unavailable, 504 Timeout
 
 # Model per role: None = your default model. Aliases: "sonnet", "opus", "haiku".
-MODELS: dict[str, str | None] = {"implementer": None, "verifier": None, "tutor": "sonnet"}
+MODELS: dict[str, str | None] = {"implementer": "opus", "verifier": "opus", "tutor": "sonnet"}
 MAX_TURNS = {"implementer": 60, "verifier": 60, "tutor": 30}
 
 READ_TOOLS = [
@@ -321,6 +321,8 @@ def run_agent(role: str, ticket: Ticket, prompt: str, tools: list[str], attempt:
     cmd = [
         find_claude(),
         "-p",
+        "--effort",
+        "max",
         "--output-format",
         "stream-json",
         "--verbose",
