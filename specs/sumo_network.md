@@ -83,6 +83,7 @@ invalid value raises `ValueError` naming the field (in `__post_init__`).
 | `decel` | `float` | `4.5` | max deceleration (m/s²) | finite and `> 0` |
 | `max_speed` | `float` | `MAX_SPEED` (`13.89`) | max vehicle speed (m/s, SUMO `maxSpeed`) | finite and `> 0` |
 | `sigma` | `float` | `0.0` | Krauss driver imperfection (`0.0` = deterministic autonomous vehicle) | finite and in `[0, 1]` |
+| `speed_dev` | `float` | `0.0` | spread of each car's desired speed factor (SUMO `speedDev`); `0.0` = every car drives exactly at the speed limit, which keeps `sumo_env`'s free-flow arrival estimate exact. Always written explicitly, because SUMO's own default is `0.1` (random speeds, about 80-120% of the limit) | finite and `>= 0` |
 | `tau` | `float` | `1.0` | desired time headway (s) | finite and `> 0` |
 | `v_class` | `str` | `"passenger"` | SUMO `vClass` | not empty |
 
@@ -161,7 +162,7 @@ for calibration/tests):
 4. Writes `<routes>` containing:
    - one `<vType>` from `vtype` (or `VehicleTypeConfig()`), with attributes
      `id`, `vClass`, `length`, `minGap`, `accel`, `decel`, `maxSpeed`, `sigma`,
-     `tau`;
+     `speedDev`, `tau`;
    - one `<route>` per lane in `LANES` order:
      - `<route id="route_L" edges="L_in L_out"/>`
      - `<route id="route_U" edges="U_in U_out"/>`
@@ -263,7 +264,7 @@ With `vehicles = generate_batch(5, seed=1)` ([dataset.md](dataset.md#instance-ge
 ```xml
 <?xml version='1.0' encoding='utf-8'?>
 <routes>
-  <vType id="car" vClass="passenger" length="5" minGap="2.5" accel="2.6" decel="4.5" maxSpeed="13.89" sigma="0" tau="1" />
+  <vType id="car" vClass="passenger" length="5" minGap="2.5" accel="2.6" decel="4.5" maxSpeed="13.89" sigma="0" speedDev="0" tau="1" />
   <route id="route_L" edges="L_in L_out" />
   <route id="route_U" edges="U_in U_out" />
   <vehicle id="L1" type="car" route="route_L" depart="0.36" departLane="0" departSpeed="max" departPos="base" />
@@ -306,6 +307,8 @@ Without SUMO installed (pure XML tests):
   unsorted.
 - `write_routes` with an empty list writes `<vType>` and both `<route>`
   elements and 0 `<vehicle>` elements.
+- `write_routes` always writes `speedDev` on the `<vType>` (`"0"` by default),
+  so SUMO never applies its own random default.
 - `write_sumocfg` stores relative POSIX paths (no backslashes) and omits `<end>`
   when `end_time is None`.
 - Every invalid config value or duplicate vehicle ID raises `ValueError` naming
@@ -350,3 +353,5 @@ With SUMO installed (`@pytest.mark.sumo`):
 - Measuring `crossing_time` and `switch_time` from SUMO runs: `calibration.md`.
 - Traffic-light signal plans and timing baseline: `baseline_lights.md`.
 - Two-way roads (`R`, `D` and turns): stage 2 update of this spec.
+- Mixed speeds (`speed_dev > 0`) and using each car's own speed factor in the
+  arrival estimate: later phase ([sumo_env.md](sumo_env.md)).

@@ -23,6 +23,9 @@ In `src/aim/sumo_env.py`:
   cars stop).
 - `HOLD_DURATION: float = 1e6` (s; duration passed to `setStop` until
   `release_vehicle` cancels or resumes it).
+- `ARRIVAL_STEP: float = 0.01` (s; minimum gap between the arrival estimates
+  of consecutive cars of a lane, the same convention as the instance
+  generator).
 - `class SumoError(RuntimeError)`: raised for any SUMO/TraCI failure (crash,
   unexpected disconnect, invalid lifecycle call), so callers never import
   `traci.exceptions`.
@@ -95,8 +98,11 @@ Pure functions in `src/aim/sumo_env.py` (testable without SUMO installed):
 `estimate_arrival_time(sim_time: float, lane_position: float, lane_length: float, free_flow_speed: float, prev_arrival_time: float | None = None) -> float`
 - Computes `remaining = max(0.0, lane_length - lane_position)` and
   `raw = sim_time + remaining / free_flow_speed`.
-- If `prev_arrival_time is not None`, returns `max(raw, prev_arrival_time)` to
-  guarantee the no-overtaking monotonicity rule of [model.md](model.md#lane-order).
+- If `prev_arrival_time is not None`, returns
+  `max(raw, prev_arrival_time + ARRIVAL_STEP)`: arrival times are strictly
+  increasing along a lane. This guarantees the no-overtaking rule of
+  [model.md](model.md#lane-order) and avoids equal arrival times, which
+  `lane_queues` would break by `id` as strings (`"L10"` before `"L9"`).
 - Rules: all numeric inputs must be finite; `sim_time >= 0`,
   `lane_position >= 0`, `lane_length > 0`, `free_flow_speed > 0`, and
   `prev_arrival_time >= 0` (when not `None`); otherwise `ValueError` naming the
@@ -154,7 +160,10 @@ exceptions.
      - reads `pos = conn.vehicle.getLanePosition(veh_id)`,
        `veh_max_speed = conn.vehicle.getMaxSpeed(veh_id)`, and
        `veh_length = conn.vehicle.getLength(veh_id)`;
-     - computes `v_free = min(lane_max_speed[lane], veh_max_speed)`;
+     - computes `v_free = min(lane_max_speed[lane], veh_max_speed)` (exact at
+       stage 1 because every car has `speedDev = 0`, see
+       [sumo_network.md](sumo_network.md#vehicletypeconfig); a car's own speed
+       factor is not used yet);
      - computes `arrival_time = estimate_arrival_time(t, pos, lane_length[lane], v_free, last_arrival_on_lane[lane])`
        and updates `last_arrival_on_lane[lane] = arrival_time`;
      - stores the vehicle's frozen `arrival_time`, `crossing_time = config.crossing_time`,
@@ -246,16 +255,17 @@ Suppose a test network has `lane_length = 195.0` m, `max_speed = 10.0` m/s,
 |---|---|---|
 | `0.5` | `L1` first seen on `L_in_0` at `pos = 5.0` m | `arrival_time = 0.5 + (195.0 - 5.0) / 10.0 = 19.5` s (frozen) |
 | `1.1` | `U1` first seen on `U_in_0` at `pos = 5.0` m | `arrival_time = 1.1 + (195.0 - 5.0) / 10.0 = 20.1` s (frozen) |
-| `1.5` | `L2` first seen behind `L1` with raw estimate `19.0` s | clamped to `max(19.0, 19.5) = 19.5` s (lane monotonicity) |
+| `1.5` | `L2` first seen behind `L1` with raw estimate `19.0` s | clamped to `max(19.0, 19.5 + 0.01) = 19.51` s (strictly after `L1`) |
 | `22.0` | `L1` is held and stopped at `pos = 194.0` m (`speed = 0.0`) | `waiting_vehicles()` still reports `L1` with `arrival_time = 19.5` s (does **not** include waiting); `queue_lengths["L"] >= 1` |
 | `23.0` | After `release_vehicle("L1")`, `L1` enters `:J_0` | `entry_time = 23.0` s (`waiting_time = 23.0 - 19.5 = 3.5` s); `L1` moves from `waiting_vehicles()` to `junction_vehicles()` |
 | `24.4` | `L1` reaches `L_out` with `pos = 5.2 >= 5.0` m | `exit_time = 24.4` s (`passing_time = 24.4 - 23.0 = 1.4` s); `L1` leaves `junction_vehicles()` |
 
 ## Properties (useful for tests)
 Without SUMO installed (pure functions and mocked TraCI):
-- `estimate_arrival_time` never returns a value smaller than `sim_time` or
-  smaller than `prev_arrival_time`; invalid inputs raise `ValueError` naming
-  the parameter.
+- `estimate_arrival_time` never returns a value smaller than `sim_time`, and
+  always returns at least `prev_arrival_time + ARRIVAL_STEP` when
+  `prev_arrival_time` is given; invalid inputs raise `ValueError` naming the
+  parameter.
 - `build_sumo_command` includes `"-c"`, `str(config.sumocfg)`, `"--no-step-log"`,
   and only adds `"--step-length"` / `"--seed"` when not `None`.
 - Invalid `SumoEnvConfig` values raise `ValueError` naming the field.
@@ -265,8 +275,8 @@ Without SUMO installed (pure functions and mocked TraCI):
 - `close()` is idempotent and still cleans up after a simulated
   `FatalTraCIError` during `step()`.
 - `waiting_vehicles()` always returns valid `Vehicle` objects whose
-  `arrival_time` values are frozen across steps and non-decreasing along each
-  lane (satisfying [model.md](model.md#lane-order)).
+  `arrival_time` values are frozen across steps and strictly increasing along
+  each lane (satisfying [model.md](model.md#lane-order)).
 
 With SUMO installed (`@pytest.mark.sumo`):
 - Starting a scenario built by [sumo_network.md](sumo_network.md) with
@@ -279,6 +289,13 @@ With SUMO installed (`@pytest.mark.sumo`):
 - Calling `hold_vehicle(veh_id)` stops the car before the stop line
   (`queue_lengths[lane] >= 1` while held); calling `release_vehicle(veh_id)`
   lets it cross and record `entry_time` and `exit_time`.
+- **Release while approaching** (the controller's main path, which cancels the
+  upcoming stop): on a scenario with `speed_dev = 0`, a car held on detection
+  and released at the first step with `t >= arrival_time - 3.0`, with no other
+  car in its way, never brakes (its speed stays `>= 0.9 * v_free` until it
+  enters `J`) and gets `arrival_time <= entry_time <= arrival_time + step_length`
+  (within floating-point tolerance). Checked on both lanes (`L` and `U`). This
+  also checks the free-flow arrival estimate.
 
 ## Storage and dependencies
 - `traci` is imported lazily inside `src/aim/sumo_env.py` (never at package
@@ -315,3 +332,6 @@ With SUMO installed (`@pytest.mark.sumo`):
   `calibration.md`.
 - Fixed-time / actuated traffic-light baseline: `baseline_lights.md`.
 - Computing per-run and per-experiment statistics from logs: `experiments.md`.
+- Mixed speeds and each car's own speed factor (`vehicle.getSpeedFactor`) in
+  the arrival estimate: later phase (needs `speed_dev > 0` in
+  [sumo_network.md](sumo_network.md)).

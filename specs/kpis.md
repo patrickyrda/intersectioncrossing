@@ -86,7 +86,7 @@ Raw logs go to `sumo_output/`, summaries to `results/` (see `CLAUDE.md`).
 | `id`, `lane`, `movement` | as in `Vehicle` |
 | `arrival_time` | free-flow estimate sent to the manager (s) |
 | `crossing_time` | value given to the optimizer (s) |
-| `planned_entry_time` | entry time predicted by the last schedule before the car entered (s); compares the model with SUMO, used by `calibration.md` |
+| `planned_entry_time` | entry time predicted by the last plan before the car was released (s); compares the model with SUMO, used by `calibration.md` |
 | `entry_time` | when the car entered the junction (s) |
 | `exit_time` | when it left the junction (s) |
 
@@ -94,10 +94,12 @@ Raw logs go to `sumo_output/`, summaries to `results/` (see `CLAUDE.md`).
 `queue_length`.
 
 **Decision log**, one row per optimizer call: `run_id`, `time`, `n_cars` (cars in
-the snapshot), `decision_time_s`.
+the snapshot), `solver` (the algorithm that made the decision: `"fcfs"`, `"ga"`
+or `"brute_force"`; it differs from the run's `method` only in `"hybrid"` runs),
+`code` (the passing order chosen), `decision_time_s`.
 
 **Run log**, one row per run: `run_id`, `method` (`"fcfs"`, `"ga"`,
-`"brute_force"`, `"traffic_lights"`, later `"seq2seq"`), `seed`,
+`"hybrid"`, `"traffic_lights"`, later `"seq2seq"`), `seed`,
 `arrival_rate`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, and the
 parameters used (`switch_time`, the GA config, ...).
 

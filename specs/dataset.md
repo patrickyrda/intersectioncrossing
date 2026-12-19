@@ -1,9 +1,10 @@
 # Dataset: random instances and their solutions
 
-Builds the data the Seq2Seq model will learn from: many random instances
-(batches of cars), each solved by FCFS, the GA and, when small enough, brute
-force. One instance becomes one row of a table, saved as a JSONL file. Stage 1
-only.
+Builds many random instances (batches of cars), each solved by FCFS, the GA
+and, when small enough, brute force: the offline evaluation of the GA and the
+labelling pipeline. Live snapshots recorded in SUMO are the main source of
+Seq2Seq training data (snapshot-dataset spec, later). One instance becomes one
+row of a table, saved as a JSONL file. Stage 1 only.
 
 Code is split by concern:
 - `src/aim/generator.py`: creates random instances (plain Python, no pandas);
