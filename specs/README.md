@@ -15,7 +15,9 @@ e.g. `specs/encoding.md#decode`.
 | [kpis.md](kpis.md) | KPI names, definitions and units (model and SUMO), the raw data SUMO must log | reference (no ticket) |
 | [sumo_network.md](sumo_network.md) | The stage-1 one-way crossing as SUMO network, route and config files, built by a script | ready |
 | [sumo_env.md](sumo_env.md) | TraCI wrapper: start/stop SUMO, read approaching cars as `Vehicle`s, hold/release/speed control, raw KPI observations | ready |
-| [controller.md](controller.md) | V2I control loop: runs FCFS, GA or brute force on snapshots, enforces passing order, writes raw KPI logs to `sumo_output/` | ready |
+| [controller.md](controller.md) | V2I control loop: runs FCFS, GA or hybrid (brute force on small snapshots, GA otherwise) on snapshots, enforces passing order, writes raw KPI logs to `sumo_output/` | ready |
+| [calibration.md](calibration.md) | Measures `crossing_time` and `switch_time` in SUMO; the single file `results/calibration.json` the scripts read | ready |
+| [baseline_lights.md](baseline_lights.md) | Traffic-light reference: the same scenario with SUMO's fixed-time light, same logs (`method = "traffic_lights"`) | ready |
 
 ## Roadmap
 The big steps, in order, and their specs. A ticket is created only once its
@@ -24,10 +26,11 @@ spec is written.
 | Step | What it adds | Specs |
 |---|---|---|
 | Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
-| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller` (written), `calibration`, `baseline_lights` |
+| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights` (written) |
+| Test and analyse stage 1 in SUMO | Run FCFS, GA, hybrid and the traffic lights, check the program behaves and look at the data before scaling up (time-boxed): model vs SUMO, option 2, keep hybrid or not, snapshot recording, which stage next | none (analysis notebooks); decisions go into the specs they change |
 | Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `compatibility`; updates of `model`, `fitness`, `ga`, `sumo_network` |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
-| Seq2Seq | A model that predicts the GA's passing order directly. Can start as soon as the stage 1 dataset exists. | `seq2seq`, `seq2seq_eval` |
+| Seq2Seq | A model that learns the GA's passing order from labelled live SUMO snapshots, then runs as a controller method. Needs the SUMO controller. | `snapshot_dataset`, `seq2seq`, `seq2seq_eval` |
 | Experiments | The final runs, statistics and comparisons for the report | `experiments` |
 
 ## Writing a new spec
@@ -36,8 +39,8 @@ Whoever writes a spec (a person or an agent) follows these rules:
 - **KPIs:** if the spec produces or uses results (SUMO interface, controller,
   calibration, baselines, experiments, Seq2Seq evaluation), read
   [kpis.md](kpis.md) first. Use the KPI names and units defined there, and make
-  sure the raw data each KPI needs is logged. A new or changed KPI goes into `kpis.md`
-    first, then is used.
+  sure the raw data each KPI needs is logged. A new or changed KPI goes into
+  `kpis.md` first, then is used.
 - **Write every decision down.** Agents only know what is in the repo: a choice
   made in a meeting or a chat goes into the spec.
 - **Parameters, not constants:** values that may change (times, rates, limits)
