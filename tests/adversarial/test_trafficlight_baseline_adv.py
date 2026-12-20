@@ -13,7 +13,7 @@ import pytest
 from aim.controller import MAX_STEPS, VehicleLogRow
 from aim.generator import generate_batch
 from aim.model import LANES
-from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, VehicleRecord, find_sumo
+from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
 from aim.sumo_network import (
     INCOMING_EDGES,
     JUNCTION_ID,
@@ -205,6 +205,99 @@ def test_signature_defaults_to_max_steps_and_keeps_the_spec_parameter_order() ->
     positional = run_baseline(EndlessEnv(), 7, 0.3, "custom-run", 4)  # type: ignore[arg-type]
     assert (positional.seed, positional.arrival_rate) == (7, 0.3)
     assert (positional.run_id, positional.steps_run) == ("custom-run", 4)
+
+
+CRASH_AFTER = 3
+"""Steps that succeed before SUMO dies in ``CrashingEnv``."""
+
+
+class CrashingEnv:
+    """Fake started ``SumoEnv`` whose SUMO dies after ``CRASH_AFTER`` steps.
+
+    Like ``SumoEnv`` on a ``FatalTraCIError``, the failing call closes the environment and
+    raises ``SumoError``; every later call then raises ``SumoError`` (env not running).
+    """
+
+    total_collisions = 0
+    total_teleports = 0
+
+    def __init__(self, crash_in: str) -> None:
+        """``crash_in`` is the call that meets the dead SUMO: ``"is_done"`` or ``"step"``."""
+        self.crash_in = crash_in
+        self.steps = 0
+        self.running = True
+        self.forbidden_calls: list[str] = []
+
+    def _check(self, call: str) -> None:
+        """Raise ``SumoError`` if stopped, or (and stop) if ``call`` meets the dead SUMO."""
+        if not self.running:
+            raise SumoError("SumoEnv is not running: call start() first")
+        if call == self.crash_in and self.steps == CRASH_AFTER:
+            self.running = False
+            raise SumoError(f"SUMO terminated unexpectedly during {call}()")
+
+    def is_done(self) -> bool:
+        """Never done while SUMO is alive."""
+        self._check("is_done")
+        return False
+
+    def step(self) -> StepInfo:
+        """Advance by 0.1 s while SUMO is alive."""
+        self._check("step")
+        self.steps += 1
+        return StepInfo(
+            time=self.steps / 10, queue_lengths={}, collisions=0, teleports=0, min_expected=1
+        )
+
+    def vehicle_records(self) -> list[VehicleRecord]:
+        """One car already seen, so a partial result would look like a normal run."""
+        return [VehicleRecord("L1", "L", "straight", 0.5, 2.0, None, None)]
+
+    def queue_records(self) -> list[tuple[float, str, int]]:
+        """No sample."""
+        return []
+
+    def hold_vehicle(self, veh_id: str) -> bool:
+        """Recorded: the baseline never holds."""
+        self.forbidden_calls.append("hold_vehicle")
+        return True
+
+    def release_vehicle(self, veh_id: str) -> None:
+        """Recorded: the baseline never releases."""
+        self.forbidden_calls.append("release_vehicle")
+
+    def set_vehicle_speed(self, veh_id: str, speed: float) -> None:
+        """Recorded: the baseline never sets a speed."""
+        self.forbidden_calls.append("set_vehicle_speed")
+
+    def start(self) -> None:
+        """Recorded: the caller owns the lifecycle (no restart after a crash)."""
+        self.forbidden_calls.append("start")
+
+    def close(self) -> None:
+        """Recorded: the caller owns the lifecycle."""
+        self.forbidden_calls.append("close")
+
+
+@pytest.mark.parametrize("crash_in", ["is_done", "step"])
+def test_sumo_dying_mid_run_raises_sumo_error_instead_of_a_partial_result(crash_in: str) -> None:
+    """Risk: a ``SumoError`` met after some steps is swallowed and a partial run is returned.
+
+    The author only checks an env that is stopped before the first ``is_done()`` call. An
+    implementation that checks the env once, then wraps the loop in ``try/except SumoError``
+    (or ``break``s on it) to "keep what was simulated", passes that test, yet turns a SUMO
+    crash into a short run with normal-looking logs that ``save_run_logs`` would write next
+    to real ones. Here SUMO dies after 3 good steps and the next ``is_done()`` or ``step()``
+    meets it; like ``SumoEnv``, that call closes the env, so ``is_done()`` raises from then
+    on. The ``SumoError`` must reach the caller, with no restart, close or control call.
+    """
+    env = CrashingEnv(crash_in)
+
+    with pytest.raises(SumoError):
+        run_baseline(env, seed=1)  # type: ignore[arg-type]
+
+    assert env.steps == CRASH_AFTER
+    assert env.forbidden_calls == []
 
 
 # --- With SUMO -----------------------------------------------------------------
