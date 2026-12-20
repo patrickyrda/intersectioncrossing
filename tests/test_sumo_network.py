@@ -1,13 +1,20 @@
-"""Tests for aim.sumo_network XML builders and configs (specs/sumo_network.md)."""
+"""Tests for aim.sumo_network and scripts/build_sumo_network.py (specs/sumo_network.md)."""
 
 import dataclasses
+import importlib.util
+import os
 import re
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 
+import aim.sumo_network as sumo_network
 from aim.generator import generate_batch
 from aim.model import LANES, Vehicle
 from aim.sumo_network import (
@@ -24,12 +31,16 @@ from aim.sumo_network import (
     NetworkConfig,
     SimConfig,
     VehicleTypeConfig,
+    build_network,
+    find_netconvert,
     write_plain_xml,
     write_routes,
     write_sumocfg,
 )
 
 _SCI_NOTATION_RE = re.compile(r'"-?\d+(?:\.\d+)?[eE][+-]?\d+"')
+_BUILD_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "build_sumo_network.py"
+_FAKE_NETCONVERT = Path("fake-sumo") / "bin" / "netconvert"
 
 
 def make_vehicle(
@@ -513,3 +524,364 @@ def test_write_sumocfg_nested_relative_posix_paths_and_custom_config(tmp_path: P
     assert _cfg_value(root, "processing/collision.check-junctions") == "false"
     assert _cfg_value(root, "processing/collision.action") == "remove"
     assert _cfg_value(root, "processing/time-to-teleport") == "-1"
+
+
+# --- Helpers for the compiler and build script -------------------------------
+
+
+@dataclass
+class FakeNetconvert:
+    """Stand-in for ``subprocess.run``: records netconvert calls and writes the output file."""
+
+    returncode: int = 0
+    stderr: str = ""
+    calls: list[list[str]] = field(default_factory=list)
+
+    def __call__(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        """Record ``command``, write a placeholder ``--output-file`` on success, return result."""
+        args = [str(arg) for arg in command]
+        self.calls.append(args)
+        if self.returncode == 0:
+            Path(args[args.index("--output-file") + 1]).write_text("<net/>", encoding="utf-8")
+        return subprocess.CompletedProcess(args, self.returncode, stdout="", stderr=self.stderr)
+
+
+@pytest.fixture
+def fake_netconvert(monkeypatch: pytest.MonkeyPatch) -> FakeNetconvert:
+    """Replace netconvert lookup and execution so ``build_network`` runs without SUMO."""
+    fake = FakeNetconvert()
+    monkeypatch.setattr(sumo_network, "find_netconvert", lambda: _FAKE_NETCONVERT)
+    monkeypatch.setattr(sumo_network.subprocess, "run", fake)
+    return fake
+
+
+def _load_build_script() -> ModuleType:
+    """Import ``scripts/build_sumo_network.py`` as a module (``scripts/`` is not a package)."""
+    spec = importlib.util.spec_from_file_location("build_sumo_network", _BUILD_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fake_which(found: dict[str | None, str], calls: list[tuple[str, str | None]]) -> Callable:
+    """Return a ``shutil.which`` stub answering from ``found`` keyed by its ``path`` argument."""
+
+    def which(cmd: str, mode: int = os.F_OK | os.X_OK, path: str | None = None) -> str | None:
+        """Record the lookup and return the stubbed result for ``path``."""
+        calls.append((cmd, path))
+        return found.get(path)
+
+    return which
+
+
+def _plain_xml_paths(out_dir: Path, prefix: str = "crossing") -> list[Path]:
+    """Return the three plain XML paths written by ``write_plain_xml``."""
+    return [out_dir / f"{prefix}.{kind}.xml" for kind in ("nod", "edg", "con")]
+
+
+# --- find_netconvert ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("on_path", [True, False], ids=["on_path", "sumo_home_fallback"])
+def test_find_netconvert_on_path_then_sumo_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, on_path: bool
+) -> None:
+    """find_netconvert returns the PATH hit first, else falls back to $SUMO_HOME/bin."""
+    sumo_home_bin = str(tmp_path / "bin")
+    path_hit = str(Path("usr") / "bin" / "netconvert")
+    home_hit = str(tmp_path / "bin" / "netconvert")
+    found = {None: path_hit} if on_path else {sumo_home_bin: home_hit}
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setenv("SUMO_HOME", str(tmp_path))
+    monkeypatch.setattr(sumo_network.shutil, "which", _fake_which(found, calls))
+
+    result = find_netconvert()
+
+    if on_path:
+        assert result == Path(path_hit)
+        assert calls == [("netconvert", None)]
+    else:
+        assert result == Path(home_hit)
+        assert calls == [("netconvert", None), ("netconvert", sumo_home_bin)]
+
+
+@pytest.mark.parametrize("sumo_home_set", [True, False], ids=["sumo_home_set", "no_sumo_home"])
+def test_find_netconvert_missing_raises_file_not_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sumo_home_set: bool
+) -> None:
+    """find_netconvert raises FileNotFoundError naming netconvert when no lookup finds it."""
+    if sumo_home_set:
+        monkeypatch.setenv("SUMO_HOME", str(tmp_path))
+    else:
+        monkeypatch.delenv("SUMO_HOME", raising=False)
+    monkeypatch.setattr(sumo_network.shutil, "which", _fake_which({}, []))
+
+    with pytest.raises(FileNotFoundError, match="netconvert.*SUMO_HOME"):
+        find_netconvert()
+
+
+# --- build_network (mocked netconvert) ---------------------------------------
+
+
+def test_build_network_writes_plain_xml_and_runs_netconvert(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_netconvert: FakeNetconvert
+) -> None:
+    """build_network calls write_plain_xml, runs the spec netconvert command, returns <net>."""
+    plain_calls: list[tuple[object, ...]] = []
+    real_write_plain_xml = sumo_network.write_plain_xml
+
+    def spy(*args: object) -> tuple[Path, Path, Path]:
+        """Record the arguments and delegate to the real ``write_plain_xml``."""
+        plain_calls.append(args)
+        return real_write_plain_xml(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sumo_network, "write_plain_xml", spy)
+    out_dir = tmp_path / "nested" / "net"
+    config = NetworkConfig(max_speed=10.0)
+
+    net_path = build_network(str(out_dir), config, prefix="custom")
+
+    assert plain_calls == [(str(out_dir), config, "custom")]
+    nod, edg, con = _plain_xml_paths(out_dir, "custom")
+    assert net_path == out_dir / "custom.net.xml"
+    assert fake_netconvert.calls == [
+        [
+            str(_FAKE_NETCONVERT),
+            "--node-files",
+            str(nod),
+            "--edge-files",
+            str(edg),
+            "--connection-files",
+            str(con),
+            "--no-turnarounds",
+            "--output-file",
+            str(net_path),
+        ]
+    ]
+    edges_root = ET.parse(edg).getroot()
+    assert all(el.attrib["speed"] == "10" for el in edges_root)
+
+
+def test_build_network_nonzero_exit_raises_runtime_error_with_stderr(
+    tmp_path: Path, fake_netconvert: FakeNetconvert
+) -> None:
+    """build_network raises RuntimeError including netconvert's stderr on a non-zero exit."""
+    fake_netconvert.returncode = 1
+    fake_netconvert.stderr = "Error: unknown node 'X' in edge 'L_in'"
+
+    with pytest.raises(RuntimeError, match="unknown node 'X' in edge 'L_in'"):
+        build_network(tmp_path)
+    assert not (tmp_path / "crossing.net.xml").exists()
+
+
+@pytest.mark.parametrize("keep_plain_xml", [True, False])
+def test_build_network_keep_plain_xml(
+    tmp_path: Path, fake_netconvert: FakeNetconvert, keep_plain_xml: bool
+) -> None:
+    """build_network keeps the plain XML files when asked, deletes them otherwise."""
+    net_path = build_network(tmp_path, keep_plain_xml=keep_plain_xml)
+
+    assert net_path.exists()
+    assert [p.exists() for p in _plain_xml_paths(tmp_path)] == [keep_plain_xml] * 3
+
+
+# --- scripts/build_sumo_network.py (mocked netconvert) -----------------------
+
+
+def test_build_script_defaults_write_scenario(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_netconvert: FakeNetconvert
+) -> None:
+    """The build script uses the spec defaults and writes crossing.* into sumo/stage1."""
+    script = _load_build_script()
+    args = script.build_parser().parse_args([])
+    assert vars(args) == {
+        "out_dir": Path("sumo") / "stage1",
+        "prefix": "crossing",
+        "road_length": 200.0,
+        "max_speed": 13.89,
+        "junction_type": "priority",
+        "n_cars": 20,
+        "seed": 0,
+        "arrival_rate": 0.2,
+        "step_length": 0.1,
+        "end_time": None,
+    }
+
+    monkeypatch.chdir(tmp_path)
+    assert script.main([]) == 0
+
+    out_dir = tmp_path / "sumo" / "stage1"
+    for suffix in ("net.xml", "rou.xml", "sumocfg"):
+        assert (out_dir / f"crossing.{suffix}").is_file()
+    rou_root = ET.parse(out_dir / "crossing.rou.xml").getroot()
+    expected = generate_batch(n_cars=20, seed=0, arrival_rate=0.2)
+    assert [el.attrib["id"] for el in rou_root.findall("vehicle")] == [v.id for v in expected]
+    vtype_el = rou_root.find("vType")
+    assert vtype_el is not None and vtype_el.attrib["maxSpeed"] == "13.89"
+    cfg_root = ET.parse(out_dir / "crossing.sumocfg").getroot()
+    assert cfg_root.find("time/end") is None
+
+
+def test_build_script_custom_args_reach_every_config(
+    tmp_path: Path, fake_netconvert: FakeNetconvert
+) -> None:
+    """Every CLI argument reaches its target; --max-speed goes to the network and the vType."""
+    out_dir = tmp_path / "scenario"
+    argv = [
+        "--out-dir",
+        str(out_dir),
+        "--prefix",
+        "demo",
+        "--road-length",
+        "150",
+        "--max-speed",
+        "10",
+        "--junction-type",
+        "right_before_left",
+        "--n-cars",
+        "6",
+        "--seed",
+        "3",
+        "--arrival-rate",
+        "0.5",
+        "--step-length",
+        "0.05",
+        "--end-time",
+        "500",
+    ]
+
+    assert _load_build_script().main(argv) == 0
+
+    for suffix in ("net.xml", "rou.xml", "sumocfg"):
+        assert (out_dir / f"demo.{suffix}").is_file()
+    nod, edg, _ = _plain_xml_paths(out_dir, "demo")
+    nodes = {el.attrib["id"]: el.attrib for el in ET.parse(nod).getroot()}
+    assert nodes["W"]["x"] == "-150"
+    assert nodes[JUNCTION_ID]["type"] == "right_before_left"
+    assert all(el.attrib["speed"] == "10" for el in ET.parse(edg).getroot())
+
+    rou_root = ET.parse(out_dir / "demo.rou.xml").getroot()
+    vtype_el = rou_root.find("vType")
+    assert vtype_el is not None and vtype_el.attrib["maxSpeed"] == "10"
+    expected = generate_batch(n_cars=6, seed=3, arrival_rate=0.5)
+    emitted = [(el.attrib["id"], float(el.attrib["depart"])) for el in rou_root.findall("vehicle")]
+    assert emitted == [(v.id, v.arrival_time) for v in expected]
+
+    cfg_root = ET.parse(out_dir / "demo.sumocfg").getroot()
+    assert _cfg_value(cfg_root, "input/net-file") == "demo.net.xml"
+    assert _cfg_value(cfg_root, "input/route-files") == "demo.rou.xml"
+    assert _cfg_value(cfg_root, "time/step-length") == "0.05"
+    assert _cfg_value(cfg_root, "time/end") == "500"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--max-speed", "0"], ["--junction-type", "unregulated"], ["--prefix", "a/b"]],
+    ids=["zero_max_speed", "unregulated_junction", "prefix_with_separator"],
+)
+def test_build_script_invalid_argument_exits_with_usage_error(
+    tmp_path: Path, fake_netconvert: FakeNetconvert, argv: list[str]
+) -> None:
+    """An invalid CLI value exits with code 2 before netconvert runs or any file is written."""
+    out_dir = tmp_path / "scenario"
+    with pytest.raises(SystemExit) as excinfo:
+        _load_build_script().main(["--out-dir", str(out_dir), *argv])
+
+    assert excinfo.value.code == 2
+    assert fake_netconvert.calls == []
+    assert not out_dir.exists()
+
+
+# --- Integration tests with SUMO installed -----------------------------------
+
+
+def _find_sumo() -> Path | None:
+    """Return the ``sumo`` executable from PATH or $SUMO_HOME/bin, or ``None``."""
+    found = shutil.which("sumo")
+    sumo_home = os.environ.get("SUMO_HOME")
+    if found is None and sumo_home:
+        found = shutil.which("sumo", path=str(Path(sumo_home) / "bin"))
+    return None if found is None else Path(found)
+
+
+def _sumo_installed() -> bool:
+    """Return True when both ``netconvert`` and ``sumo`` can be found."""
+    try:
+        find_netconvert()
+    except FileNotFoundError:
+        return False
+    return _find_sumo() is not None
+
+
+requires_sumo = pytest.mark.skipif(
+    not _sumo_installed(),
+    reason="Eclipse SUMO (netconvert and sumo) not found on PATH or in $SUMO_HOME/bin",
+)
+
+
+def _build_worked_example(out_dir: Path) -> Path:
+    """Build the spec worked example (generate_batch(5, seed=1)); return its .sumocfg."""
+    net_path = build_network(out_dir)
+    rou_path = write_routes(generate_batch(5, seed=1), out_dir / "crossing.rou.xml")
+    return write_sumocfg(net_path, rou_path, out_dir / "crossing.sumocfg")
+
+
+def _build_with_script(out_dir: Path) -> Path:
+    """Build the default scenario with scripts/build_sumo_network.py; return its .sumocfg."""
+    assert _load_build_script().main(["--out-dir", str(out_dir)]) == 0
+    return out_dir / "crossing.sumocfg"
+
+
+@pytest.mark.sumo
+@requires_sumo
+def test_build_network_with_sumo_compiles_straight_only_network(tmp_path: Path) -> None:
+    """The compiled .net.xml has the 4 edges, junction J and only the 2 straight connections."""
+    net_path = build_network(tmp_path)
+
+    assert net_path == tmp_path / "crossing.net.xml"
+    root = ET.parse(net_path).getroot()
+    edge_ids = {
+        el.attrib["id"] for el in root.findall("edge") if el.attrib.get("function") != "internal"
+    }
+    assert edge_ids == {"L_in", "L_out", "U_in", "U_out"}
+    assert JUNCTION_ID in {el.attrib["id"] for el in root.findall("junction")}
+    connections = [
+        (el.attrib["from"], el.attrib["to"])
+        for el in root.findall("connection")
+        if not el.attrib["from"].startswith(":")
+    ]
+    assert sorted(connections) == [("L_in", "L_out"), ("U_in", "U_out")]
+
+
+@pytest.mark.sumo
+@requires_sumo
+@pytest.mark.parametrize(
+    "build", [_build_worked_example, _build_with_script], ids=["worked_example", "build_script"]
+)
+def test_sumo_runs_scenario_without_route_or_connection_warnings(
+    tmp_path: Path, build: Callable[[Path], Path]
+) -> None:
+    """sumo -c <cfg> --no-step-log exits 0 with no unsorted-route or connection warnings."""
+    cfg_path = build(tmp_path)
+    sumo = _find_sumo()
+    assert sumo is not None
+
+    result = subprocess.run(
+        [str(sumo), "-c", str(cfg_path), "--no-step-log"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    bad_warnings = [
+        line
+        for line in output.splitlines()
+        if "warning" in line.lower()
+        and any(word in line.lower() for word in ("sort", "connection", "route"))
+    ]
+    assert bad_warnings == []

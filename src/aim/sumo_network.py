@@ -1,13 +1,21 @@
-"""SUMO XML builders for the stage-1 one-way crossing (specs/sumo_network.md)."""
+"""SUMO XML builders and network compiler for the stage-1 one-way crossing.
 
+See specs/sumo_network.md.
+"""
+
+import logging
 import math
 import os
+import shutil
+import subprocess
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
 from aim.model import LANES, Vehicle
+
+logger = logging.getLogger(__name__)
 
 JUNCTION_ID: str = "J"
 """SUMO node ID of the center intersection."""
@@ -252,6 +260,81 @@ def write_plain_xml(
     _write_xml(connections_root, connections_path)
 
     return nodes_path, edges_path, connections_path
+
+
+def find_netconvert() -> Path:
+    """Locate the SUMO ``netconvert`` executable.
+
+    Looks on ``PATH`` first, then in ``$SUMO_HOME/bin``.
+
+    Returns:
+        Path to the ``netconvert`` executable.
+
+    Raises:
+        FileNotFoundError: If ``netconvert`` is neither on ``PATH`` nor in
+            ``$SUMO_HOME/bin``.
+    """
+    found = shutil.which("netconvert")
+    sumo_home = os.environ.get("SUMO_HOME")
+    if found is None and sumo_home:
+        found = shutil.which("netconvert", path=str(Path(sumo_home) / "bin"))
+    if found is None:
+        raise FileNotFoundError(
+            "netconvert not found on PATH or in $SUMO_HOME/bin "
+            f"(SUMO_HOME={sumo_home!r}); install Eclipse SUMO and add its bin "
+            "directory to PATH, or set SUMO_HOME"
+        )
+    return Path(found)
+
+
+def build_network(
+    out_dir: str | Path,
+    config: NetworkConfig | None = None,
+    prefix: str = "crossing",
+    keep_plain_xml: bool = True,
+) -> Path:
+    """Write the plain XML files and compile them into ``<prefix>.net.xml`` with ``netconvert``.
+
+    Args:
+        out_dir: Target directory (created if missing).
+        config: Network geometry and junction config; defaults to ``NetworkConfig()``.
+        prefix: Base filename prefix; must be non-empty and contain no ``/`` or ``\\``.
+        keep_plain_xml: If ``False``, delete the three plain XML files after compiling.
+
+    Returns:
+        Path of the compiled ``<out_dir>/<prefix>.net.xml``.
+
+    Raises:
+        ValueError: If ``prefix`` is invalid.
+        FileNotFoundError: If ``netconvert`` cannot be found.
+        RuntimeError: If ``netconvert`` exits with a non-zero code (message includes stderr).
+    """
+    nodes_path, edges_path, connections_path = write_plain_xml(out_dir, config, prefix)
+    netconvert = find_netconvert()
+    net_path = Path(out_dir) / f"{prefix}.net.xml"
+    command = [
+        str(netconvert),
+        "--node-files",
+        str(nodes_path),
+        "--edge-files",
+        str(edges_path),
+        "--connection-files",
+        str(connections_path),
+        "--no-turnarounds",
+        "--output-file",
+        str(net_path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, errors="replace", check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"netconvert failed with exit code {result.returncode}:\n{result.stderr}"
+        )
+    if result.stderr:
+        logger.debug("netconvert stderr:\n%s", result.stderr)
+    if not keep_plain_xml:
+        for plain_path in (nodes_path, edges_path, connections_path):
+            plain_path.unlink(missing_ok=True)
+    return net_path
 
 
 def write_routes(
