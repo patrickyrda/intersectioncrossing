@@ -1,0 +1,338 @@
+"""Tests for ``aim.runner.run_one`` and ``scripts/run_sumo.py`` (specs/run.md).
+
+Unit tests mock the SUMO builders, ``SumoEnv`` and the controllers so they run without
+SUMO; the ``@pytest.mark.sumo`` test runs the four methods in real SUMO. Every test
+runs in a temporary working directory so no file lands in the repo.
+"""
+
+import csv
+import importlib.util
+import json
+import os
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+import pytest
+
+from aim import runner
+from aim.controller import ControllerConfig
+from aim.fitness import SWITCH_TIME
+from aim.sumo_env import DEFAULT_CROSSING_TIME, SumoEnvConfig, find_sumo
+from aim.sumo_network import NetworkConfig, find_netconvert
+
+_RUN_SUMO_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "run_sumo.py"
+_LOG_FILES = ("vehicles.csv", "queues.csv", "decisions.csv", "run.json")
+
+
+def _load_script() -> ModuleType:
+    """Import ``scripts/run_sumo.py`` as a module (``scripts/`` is not a package)."""
+    spec = importlib.util.spec_from_file_location("run_sumo", _RUN_SUMO_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _patch_runner(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
+    """Replace every SUMO-facing call of ``aim.runner`` with a recording fake."""
+    calls: list[tuple[str, Any]] = []
+    result = SimpleNamespace(run_id="fake")
+
+    class FakeSumoEnv:
+        """Context manager standing in for ``SumoEnv``."""
+
+        def __init__(self, config: SumoEnvConfig) -> None:
+            """Record the config."""
+            calls.append(("SumoEnv", config))
+
+        def __enter__(self) -> "FakeSumoEnv":
+            """Return itself."""
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            """Record the close."""
+            calls.append(("close", None))
+
+    def fake_build_network(out_dir: Path, config: NetworkConfig) -> Path:
+        """Record the network build."""
+        calls.append(("build_network", (Path(out_dir), config)))
+        return Path(out_dir) / "crossing.net.xml"
+
+    def fake_generate_batch(n_cars: int, seed: int, arrival_rate: float) -> list[str]:
+        """Record the batch generation."""
+        calls.append(("generate_batch", (n_cars, seed, arrival_rate)))
+        return ["cars"]
+
+    def fake_write_routes(vehicles: list[str], path: Path) -> Path:
+        """Record the routes file."""
+        calls.append(("write_routes", (vehicles, Path(path))))
+        return Path(path)
+
+    def fake_write_sumocfg(net: Path, rou: Path, path: Path) -> Path:
+        """Record the sumocfg file."""
+        calls.append(("write_sumocfg", (Path(net), Path(rou), Path(path))))
+        return Path(path)
+
+    def fake_run_controller(env: FakeSumoEnv, config: ControllerConfig) -> SimpleNamespace:
+        """Record the controller call."""
+        calls.append(("run_controller", config))
+        return result
+
+    def fake_run_baseline(env: FakeSumoEnv, **kwargs: Any) -> SimpleNamespace:
+        """Record the baseline call."""
+        calls.append(("run_baseline", kwargs))
+        return result
+
+    def fake_save_run_logs(res: SimpleNamespace, out_dir: str) -> dict[str, Path]:
+        """Record the log saving."""
+        calls.append(("save_run_logs", (res, out_dir)))
+        return {}
+
+    monkeypatch.setattr(runner, "SumoEnv", FakeSumoEnv)
+    monkeypatch.setattr(runner, "build_network", fake_build_network)
+    monkeypatch.setattr(runner, "generate_batch", fake_generate_batch)
+    monkeypatch.setattr(runner, "write_routes", fake_write_routes)
+    monkeypatch.setattr(runner, "write_sumocfg", fake_write_sumocfg)
+    monkeypatch.setattr(runner, "run_controller", fake_run_controller)
+    monkeypatch.setattr(runner, "run_baseline", fake_run_baseline)
+    monkeypatch.setattr(runner, "save_run_logs", fake_save_run_logs)
+    calls.append(("result", result))
+    return calls
+
+
+def test_run_one_unknown_method_raises_before_building(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC1: an unknown method raises ValueError naming method, before anything is built."""
+    monkeypatch.chdir(tmp_path)
+    calls = _patch_runner(monkeypatch)
+    with pytest.raises(ValueError, match="method"):
+        runner.run_one("random", seed=0, arrival_rate=0.2, crossing_time=2.0, switch_time=1.0)
+    assert [name for name, _ in calls] == ["result"]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("method", "junction_type", "disable_row"),
+    [
+        ("fcfs", "priority", True),
+        ("ga", "priority", True),
+        ("hybrid", "priority", True),
+        ("traffic_lights", "traffic_light", False),
+    ],
+)
+def test_run_one_mocked_builds_scenario_runs_method_and_saves_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    method: str,
+    junction_type: str,
+    disable_row: bool,
+) -> None:
+    """AC2: run_one builds sumo/runs/<run_id>/, opens SumoEnv, runs the method, saves logs."""
+    monkeypatch.chdir(tmp_path)
+    calls = _patch_runner(monkeypatch)
+    result = calls.pop(0)[1]
+
+    returned = runner.run_one(
+        method, seed=3, arrival_rate=0.2, crossing_time=1.75, switch_time=0.65
+    )
+
+    run_id = f"{method}-r0.2-s3"
+    scenario = Path("sumo") / "runs" / run_id
+    cfg = scenario / "crossing.sumocfg"
+    rou = scenario / "crossing.rou.xml"
+    net = scenario / "crossing.net.xml"
+    if method == "traffic_lights":
+        run_call = ("run_baseline", {"seed": 3, "arrival_rate": 0.2, "run_id": run_id})
+    else:
+        run_call = (
+            "run_controller",
+            ControllerConfig(
+                method=method, switch_time=0.65, seed=3, arrival_rate=0.2, run_id=run_id
+            ),
+        )
+    assert calls == [
+        ("build_network", (scenario, NetworkConfig(junction_type=junction_type))),
+        ("generate_batch", (60, 3, 0.2)),
+        ("write_routes", (["cars"], rou)),
+        ("write_sumocfg", (net, rou, cfg)),
+        (
+            "SumoEnv",
+            SumoEnvConfig(
+                sumocfg=cfg,
+                gui=False,
+                crossing_time=1.75,
+                disable_right_of_way=disable_row,
+                seed=3,
+            ),
+        ),
+        run_call,
+        ("close", None),
+        ("save_run_logs", (result, "sumo_output")),
+    ]
+    assert returned is result
+
+
+def test_run_one_mocked_passes_n_cars_and_gui(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Edge case: n_cars reaches generate_batch and gui reaches SumoEnvConfig."""
+    monkeypatch.chdir(tmp_path)
+    calls = _patch_runner(monkeypatch)
+    runner.run_one(
+        "fcfs", seed=1, arrival_rate=0.1, crossing_time=2.0, switch_time=1.0, n_cars=7, gui=True
+    )
+    by_name = dict(calls)
+    assert by_name["generate_batch"] == (7, 1, 0.1)
+    assert by_name["SumoEnv"].gui is True
+    assert by_name["run_controller"].run_id == "fcfs-r0.1-s1"
+
+
+def _patch_script(monkeypatch: pytest.MonkeyPatch, script: ModuleType) -> list[dict[str, Any]]:
+    """Replace ``run_one`` in the script with a fake that records its arguments."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_run_one(method: str, **kwargs: Any) -> SimpleNamespace:
+        """Record the call and return a fake result."""
+        calls.append({"method": method, **kwargs})
+        run_id = f"{method}-r{kwargs['arrival_rate']}-s{kwargs['seed']}"
+        return SimpleNamespace(
+            run_id=run_id, duration_s=212.4, steps_run=2124, collisions=0, teleports=0
+        )
+
+    monkeypatch.setattr(script, "run_one", fake_run_one)
+    return calls
+
+
+def test_main_placeholder_values_calls_run_one_and_prints_summary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AC3: --placeholder-values uses the defaults, prints the summary and returns 0."""
+    monkeypatch.chdir(tmp_path)
+    script = _load_script()
+    calls = _patch_script(monkeypatch, script)
+
+    def no_calibration() -> None:
+        """Fail if the calibration file is read."""
+        raise AssertionError("load_calibration must not be called")
+
+    monkeypatch.setattr(script, "load_calibration", no_calibration)
+
+    assert script.main(["--method", "ga", "--seed", "3", "--placeholder-values"]) == 0
+    assert calls == [
+        {
+            "method": "ga",
+            "seed": 3,
+            "arrival_rate": 0.2,
+            "crossing_time": DEFAULT_CROSSING_TIME,
+            "switch_time": SWITCH_TIME,
+            "n_cars": 60,
+            "gui": False,
+        }
+    ]
+    out = capsys.readouterr().out
+    assert "ga-r0.2-s3" in out
+    values_line = next(line for line in out.splitlines() if line.startswith("values:"))
+    assert "(placeholders)" in values_line
+    assert str(DEFAULT_CROSSING_TIME) in values_line and str(SWITCH_TIME) in values_line
+    assert "collisions:    0" in out and "teleports: 0" in out
+    assert "sumo_output/ga-r0.2-s3/" in out
+
+
+def test_main_reads_calibration_file_by_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """AC3: without --placeholder-values the values come from load_calibration()."""
+    monkeypatch.chdir(tmp_path)
+    script = _load_script()
+    calls = _patch_script(monkeypatch, script)
+    monkeypatch.setattr(
+        script, "load_calibration", lambda: {"crossing_time": 1.75, "switch_time": 0.65}
+    )
+
+    argv = ["--method", "traffic_lights", "--seed", "3", "--n-cars", "20", "--gui"]
+    assert script.main(argv) == 0
+    assert calls[0]["crossing_time"] == 1.75
+    assert calls[0]["switch_time"] == 0.65
+    assert calls[0]["n_cars"] == 20 and calls[0]["gui"] is True
+    values_line = next(
+        line for line in capsys.readouterr().out.splitlines() if line.startswith("values:")
+    )
+    assert "results/calibration.json" in values_line
+    assert "1.75" in values_line and "0.65" in values_line
+
+
+def test_main_missing_calibration_stops_with_its_message(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC3: a missing calibration file stops with the load_calibration message."""
+    monkeypatch.chdir(tmp_path)
+    script = _load_script()
+    calls = _patch_script(monkeypatch, script)
+    with pytest.raises(SystemExit) as info:
+        script.main(["--method", "fcfs"])
+    assert "python scripts/calibrate.py" in str(info.value.code)
+    assert "calibration.json" in str(info.value.code)
+    assert calls == []
+
+
+@pytest.mark.parametrize("argv", [["--seed", "3"], ["--method", "random"], ["--method", "seq2seq"]])
+def test_main_method_is_required_and_restricted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
+) -> None:
+    """AC3: --method is required and accepts only the four methods."""
+    monkeypatch.chdir(tmp_path)
+    script = _load_script()
+    calls = _patch_script(monkeypatch, script)
+    with pytest.raises(SystemExit) as info:
+        script.main([*argv, "--placeholder-values"])
+    assert info.value.code == 2
+    assert calls == []
+
+
+def _sumo_available() -> bool:
+    """Return whether sumo, netconvert and traci are all installed."""
+    try:
+        find_sumo()
+        find_netconvert()
+    except FileNotFoundError:
+        return False
+    sumo_home = os.environ.get("SUMO_HOME", "")
+    in_tools = bool(sumo_home) and (Path(sumo_home) / "tools" / "traci").is_dir()
+    return in_tools or importlib.util.find_spec("traci") is not None
+
+
+requires_sumo = pytest.mark.skipif(
+    not _sumo_available(), reason="SUMO (sumo and netconvert) or traci is not installed"
+)
+
+
+@pytest.mark.sumo
+@requires_sumo
+def test_run_one_real_sumo_four_methods_safe_and_paired(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """AC4: the four methods run 20 cars safely, write the logs and see the same cars."""
+    monkeypatch.chdir(tmp_path)
+    car_ids: dict[str, set[str]] = {}
+    for method in runner.RUN_METHODS:
+        result = runner.run_one(
+            method,
+            seed=0,
+            arrival_rate=0.2,
+            crossing_time=DEFAULT_CROSSING_TIME,
+            switch_time=SWITCH_TIME,
+            n_cars=20,
+        )
+        assert result.collisions == 0, method
+        assert result.teleports == 0, method
+        log_dir = tmp_path / "sumo_output" / f"{method}-r0.2-s0"
+        for name in _LOG_FILES:
+            assert (log_dir / name).is_file(), (method, name)
+        run = json.loads((log_dir / "run.json").read_text(encoding="utf-8"))
+        assert run["method"] == method
+        with (log_dir / "vehicles.csv").open(encoding="utf-8", newline="") as fh:
+            car_ids[method] = {row["id"] for row in csv.DictReader(fh)}
+    assert len(car_ids["fcfs"]) == 20
+    assert all(ids == car_ids["fcfs"] for ids in car_ids.values())
