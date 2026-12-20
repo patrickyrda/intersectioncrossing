@@ -321,8 +321,6 @@ def run_agent(role: str, ticket: Ticket, prompt: str, tools: list[str], attempt:
     cmd = [
         find_claude(),
         "-p",
-        "--effort",
-        "max",
         "--output-format",
         "stream-json",
         "--verbose",
