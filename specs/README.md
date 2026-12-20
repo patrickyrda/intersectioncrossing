@@ -18,6 +18,7 @@ e.g. `specs/encoding.md#decode`.
 | [controller.md](controller.md) | V2I control loop: runs FCFS, GA or hybrid (brute force on small snapshots, GA otherwise) on snapshots, enforces passing order, writes raw KPI logs to `sumo_output/` | ready |
 | [calibration.md](calibration.md) | Measures `crossing_time` and `switch_time` in SUMO; the single file `results/calibration.json` the scripts read | ready |
 | [baseline_lights.md](baseline_lights.md) | Traffic-light reference: the same scenario with SUMO's fixed-time light, same logs (`method = "traffic_lights"`) | ready |
+| [run.md](run.md) | **The one way to launch a SUMO run** for any method (`run_one`, `scripts/run_sumo.py`): scenario, run, logs in `sumo_output/<run_id>/` | ready |
 
 ## Roadmap
 The big steps, in order, and their specs. A ticket is created only once its
@@ -26,7 +27,7 @@ spec is written.
 | Step | What it adds | Specs |
 |---|---|---|
 | Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
-| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights` (written) |
+| SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights`, `run` (written) |
 | Test and analyse stage 1 in SUMO | Run FCFS, GA, hybrid and the traffic lights, check the program behaves and look at the data before scaling up (time-boxed): model vs SUMO, option 2, keep hybrid or not, snapshot recording, which stage next | none (analysis notebooks); decisions go into the specs they change |
 | Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `compatibility`; updates of `model`, `fitness`, `ga`, `sumo_network` |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
@@ -41,6 +42,12 @@ Whoever writes a spec (a person or an agent) follows these rules:
   [kpis.md](kpis.md) first. Use the KPI names and units defined there, and make
   sure the raw data each KPI needs is logged. A new or changed KPI goes into
   `kpis.md` first, then is used.
+- **SUMO runs go through [run.md](run.md).** A new spec that needs simulation
+  runs (analysis, snapshot recording, experiments) calls `run_one` (or
+  `scripts/run_sumo.py`); it never builds scenarios or calls `run_controller` /
+  `run_baseline` itself. ([calibration.md](calibration.md) predates this rule
+  and keeps its own small run loop.) If `run_one` lacks something, the spec asks
+  for a change to `run.md`.
 - **Write every decision down.** Agents only know what is in the repo: a choice
   made in a meeting or a chat goes into the spec.
 - **Parameters, not constants:** values that may change (times, rates, limits)
