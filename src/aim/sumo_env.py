@@ -1,17 +1,26 @@
-"""SUMO environment through TraCI: constants, errors, records and pure helpers.
+"""SUMO environment through TraCI: constants, errors, records, pure helpers and ``SumoEnv``.
 
 See ``specs/sumo_env.md``. This is the only module of ``aim`` allowed to talk to
-SUMO, and it never imports ``traci`` at import time: everything defined here works
-without SUMO or ``traci`` installed.
+SUMO, and it never imports ``traci`` at import time: ``traci`` is imported lazily by
+``SumoEnv.start()``, so everything else works without SUMO or ``traci`` installed.
 """
 
+import importlib
+import logging
 import math
 import numbers
 import os
 import shutil
+import sys
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType, TracebackType
+from typing import Any, Self
 
+from aim.model import LANES, Vehicle
 from aim.sumo_network import INCOMING_EDGES, JUNCTION_ID, OUTGOING_EDGES
 
 __all__ = [
@@ -24,6 +33,7 @@ __all__ = [
     "SPEED_MODE_V2I",
     "STOP_MARGIN",
     "StepInfo",
+    "SumoEnv",
     "SumoEnvConfig",
     "SumoError",
     "VehicleRecord",
@@ -31,6 +41,8 @@ __all__ = [
     "estimate_arrival_time",
     "find_sumo",
 ]
+
+logger = logging.getLogger(__name__)
 
 SPEED_MODE_V2I: int = 23
 """TraCI speed mode (``0b10111``) of controlled cars: keeps the safe car-following
@@ -276,3 +288,487 @@ def estimate_arrival_time(
     if prev_arrival_time is None:
         return float(raw)
     return float(max(raw, prev_arrival_time + ARRIVAL_STEP))
+
+
+# --- SumoEnv: TraCI wrapper -------------------------------------------------------
+
+_TRACI_HINT = (
+    "traci is not available: install it with `python -m pip install traci` (it is listed "
+    "in requirements.txt), or set SUMO_HOME to the SUMO installation directory so that "
+    "$SUMO_HOME/tools can be used."
+)
+
+
+class _NotRaised(Exception):
+    """Placeholder for the TraCI error classes of a ``SumoEnv`` that never started."""
+
+
+def _lane_id(edge: str) -> str:
+    """Return the SUMO ID of the single lane of ``edge`` (``<edge_id>_0``)."""
+    return f"{edge}_0"
+
+
+def _import_traci() -> ModuleType:
+    """Import ``traci`` lazily, adding ``$SUMO_HOME/tools`` to ``sys.path`` if needed.
+
+    Returns:
+        The ``traci`` module.
+
+    Raises:
+        ImportError: If ``traci`` is neither installed nor found in ``$SUMO_HOME/tools``
+            (the message tells how to install it).
+    """
+    try:
+        return importlib.import_module("traci")
+    except ImportError as exc:
+        error = exc
+    sumo_home = os.environ.get("SUMO_HOME", "")
+    tools = str(Path(sumo_home) / "tools") if sumo_home else ""
+    if tools and tools not in sys.path:
+        sys.path.append(tools)
+        try:
+            return importlib.import_module("traci")
+        except ImportError as exc:
+            error = exc
+    raise ImportError(_TRACI_HINT) from error
+
+
+def _discard_connection(traci: Any, label: str, conn: Any) -> None:
+    """Close the TraCI connection of a failed start, if there is one, ignoring TraCI errors."""
+    errors = (traci.exceptions.TraCIException, traci.exceptions.FatalTraCIError)
+    try:
+        if conn is None:
+            conn = traci.getConnection(label)  # raises if traci.start registered nothing
+        conn.close()
+    except errors as exc:
+        logger.debug("ignored TraCI error while closing a failed SUMO start: %s", exc)
+
+
+@dataclass
+class _TrackedVehicle:
+    """Mutable tracking state of one detected car, frozen into a ``VehicleRecord`` on demand."""
+
+    id: str
+    lane: str
+    arrival_time: float
+    crossing_time: float
+    length: float
+    entry_time: float | None = None
+    exit_time: float | None = None
+
+    def to_record(self) -> VehicleRecord:
+        """Return the frozen ``VehicleRecord`` of this car."""
+        return VehicleRecord(
+            id=self.id,
+            lane=self.lane,
+            movement="straight",
+            arrival_time=self.arrival_time,
+            crossing_time=self.crossing_time,
+            entry_time=self.entry_time,
+            exit_time=self.exit_time,
+        )
+
+
+class SumoEnv:
+    """A SUMO simulation of the stage-1 crossing, driven through TraCI.
+
+    Use it as a context manager (``with SumoEnv(config) as env:``): ``start()`` is called
+    on entry and ``close()`` always on exit, without suppressing exceptions. Every
+    SUMO/TraCI failure is raised as ``SumoError``, so callers never import ``traci``.
+    """
+
+    def __init__(self, config: SumoEnvConfig) -> None:
+        """Create a stopped environment for ``config``; SUMO is launched by ``start()``."""
+        self._config = config
+        self._conn: Any = None
+        self._traci_error: type[Exception] = _NotRaised
+        self._fatal_error: type[Exception] = _NotRaised
+        self._lane_lengths: dict[str, float] = {}
+        self._lane_max_speeds: dict[str, float] = {}
+        self._vehicles: dict[str, _TrackedVehicle] = {}
+        self._last_arrival: dict[str, float] = {}
+        self._held: set[str] = set()
+        self._queue_log: list[tuple[float, str, int]] = []
+        self._total_collisions = 0
+        self._total_teleports = 0
+
+    def __enter__(self) -> Self:
+        """Start SUMO and return this environment."""
+        self.start()
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close SUMO; an exception raised in the ``with`` block keeps propagating."""
+        self.close()
+
+    # --- Lifecycle -----------------------------------------------------------------
+
+    def start(self) -> None:
+        """Launch SUMO, connect to it through TraCI and reset the tracking state.
+
+        Raises:
+            SumoError: If SUMO is already running, or a TraCI error occurs during startup
+                (the connection is closed first).
+            FileNotFoundError: If ``config.sumocfg`` is not a file or SUMO cannot be found.
+            ImportError: If ``traci`` cannot be imported.
+            ValueError: If ``config.stop_margin`` is not shorter than every incoming lane
+                (SUMO is closed first; the message names ``stop_margin``).
+        """
+        if self.is_running:
+            raise SumoError("SUMO is already running: call close() before start()")
+        sumocfg = self._config.sumocfg
+        if not sumocfg.is_file():
+            raise FileNotFoundError(f"sumocfg file not found: {sumocfg}")
+        traci = _import_traci()
+        traci_error = traci.exceptions.TraCIException
+        fatal_error = traci.exceptions.FatalTraCIError
+        command = build_sumo_command(self._config)
+        label = f"aim-sumo-env-{uuid.uuid4().hex}"
+        conn: Any = None
+        lane_lengths: dict[str, float] = {}
+        lane_max_speeds: dict[str, float] = {}
+        try:
+            traci.start(command, label=label)
+            conn = traci.getConnection(label)
+            for lane in LANES:
+                lane_id = _lane_id(INCOMING_EDGES[lane])
+                lane_lengths[lane] = float(conn.lane.getLength(lane_id))
+                lane_max_speeds[lane] = float(conn.lane.getMaxSpeed(lane_id))
+        except (traci_error, fatal_error) as exc:
+            _discard_connection(traci, label, conn)
+            raise SumoError(f"could not start SUMO with {command}: {exc}") from exc
+        for lane, length in lane_lengths.items():
+            if self._config.stop_margin >= length:
+                _discard_connection(traci, label, conn)
+                raise ValueError(
+                    f"stop_margin ({self._config.stop_margin} m) must be shorter than the "
+                    f"incoming lane of {lane!r} ({length} m)"
+                )
+        self._conn = conn
+        self._traci_error = traci_error
+        self._fatal_error = fatal_error
+        self._lane_lengths = lane_lengths
+        self._lane_max_speeds = lane_max_speeds
+        self._vehicles = {}
+        self._last_arrival = {}
+        self._held = set()
+        self._queue_log = []
+        self._total_collisions = 0
+        self._total_teleports = 0
+
+    def close(self) -> None:
+        """Close the TraCI connection and stop SUMO; does nothing if not running.
+
+        A ``FatalTraCIError`` (SUMO already terminated) is ignored and the environment is
+        always marked stopped. Vehicle records and queue samples stay readable.
+        """
+        conn = self._conn
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except self._fatal_error as exc:
+            logger.debug("SUMO had already terminated when closing TraCI: %s", exc)
+        finally:
+            self._conn = None
+
+    @property
+    def is_running(self) -> bool:
+        """Whether SUMO is running (between ``start()`` and ``close()``)."""
+        return self._conn is not None
+
+    @property
+    def sim_time(self) -> float:
+        """Current simulation time (s); raises ``SumoError`` if not running."""
+        conn = self._require_running()
+        with self._traci_errors("reading the simulation time"):
+            return float(conn.simulation.getTime())
+
+    @property
+    def lane_lengths(self) -> dict[str, float]:
+        """Copy of the incoming lane lengths (m) per lane label; ``SumoError`` if not running."""
+        self._require_running()
+        return dict(self._lane_lengths)
+
+    @property
+    def total_collisions(self) -> int:
+        """Collision events counted over all steps since ``start()``."""
+        return self._total_collisions
+
+    @property
+    def total_teleports(self) -> int:
+        """Teleports started over all steps since ``start()``."""
+        return self._total_teleports
+
+    def _require_running(self) -> Any:
+        """Return the TraCI connection, or raise ``SumoError`` if SUMO is not running."""
+        if self._conn is None:
+            raise SumoError("SumoEnv is not running: call start() first")
+        return self._conn
+
+    @contextmanager
+    def _traci_errors(self, action: str) -> Iterator[None]:
+        """Re-raise TraCI errors of the block as ``SumoError``, closing first if SUMO died."""
+        try:
+            yield
+        except self._fatal_error as exc:
+            self.close()
+            raise SumoError(f"SUMO terminated unexpectedly while {action}: {exc}") from exc
+        except self._traci_error as exc:
+            raise SumoError(f"TraCI error while {action}: {exc}") from exc
+
+    def _stop_pos(self, lane: str) -> float:
+        """Position (m) on the incoming lane of ``lane`` where held cars stop."""
+        return self._lane_lengths[lane] - self._config.stop_margin
+
+    # --- Stepping and tracking -----------------------------------------------------
+
+    def step(self) -> StepInfo:
+        """Advance SUMO by one step, then update vehicle tracking, queues and counters.
+
+        Returns:
+            What SUMO reported after the step.
+
+        Raises:
+            SumoError: If SUMO is not running, crashed or closed during the step (the
+                environment is closed, the error chained to the TraCI one), or a TraCI
+                call failed.
+        """
+        conn = self._require_running()
+        with self._traci_errors("stepping the simulation"):
+            conn.simulationStep()
+            now = float(conn.simulation.getTime())
+            self._detect_new_vehicles(conn, now)
+            self._track_junction(conn, now)
+            queue_lengths = {
+                lane: int(conn.lane.getLastStepHaltingNumber(_lane_id(INCOMING_EDGES[lane])))
+                for lane in LANES
+            }
+            collisions = len(conn.simulation.getCollisions())
+            teleports = int(conn.simulation.getStartingTeleportNumber())
+            min_expected = int(conn.simulation.getMinExpectedNumber())
+        self._queue_log.extend((now, lane, queue_lengths[lane]) for lane in LANES)
+        self._total_collisions += collisions
+        self._total_teleports += teleports
+        return StepInfo(
+            time=now,
+            queue_lengths=queue_lengths,
+            collisions=collisions,
+            teleports=teleports,
+            min_expected=min_expected,
+        )
+
+    def _detect_new_vehicles(self, conn: Any, now: float) -> None:
+        """Record the cars seen for the first time on an incoming lane, front to back."""
+        for lane in LANES:
+            lane_id = _lane_id(INCOMING_EDGES[lane])
+            for veh_id in reversed(conn.lane.getLastStepVehicleIDs(lane_id)):
+                if veh_id in self._vehicles:
+                    continue
+                pos = float(conn.vehicle.getLanePosition(veh_id))
+                veh_max_speed = float(conn.vehicle.getMaxSpeed(veh_id))
+                veh_length = float(conn.vehicle.getLength(veh_id))
+                v_free = min(self._lane_max_speeds[lane], veh_max_speed)
+                arrival_time = estimate_arrival_time(
+                    now, pos, self._lane_lengths[lane], v_free, self._last_arrival.get(lane)
+                )
+                self._last_arrival[lane] = arrival_time
+                self._vehicles[veh_id] = _TrackedVehicle(
+                    id=veh_id,
+                    lane=lane,
+                    arrival_time=arrival_time,
+                    crossing_time=self._config.crossing_time,
+                    length=veh_length,
+                )
+                if self._config.disable_right_of_way:
+                    conn.vehicle.setSpeedMode(veh_id, SPEED_MODE_V2I)
+
+    def _track_junction(self, conn: Any, now: float) -> None:
+        """Set the entry and exit times of the cars that reached or cleared junction ``J``."""
+        junction_prefix = f":{JUNCTION_ID}_"
+        for vehicle in self._vehicles.values():
+            if vehicle.entry_time is not None and vehicle.exit_time is not None:
+                continue
+            try:
+                road_id = conn.vehicle.getRoadID(vehicle.id)
+            except self._traci_error:
+                # The car has left the network: if it was inside J, it has cleared it.
+                if vehicle.entry_time is not None and vehicle.exit_time is None:
+                    vehicle.exit_time = now
+                continue
+            outgoing = OUTGOING_EDGES[vehicle.lane]
+            if vehicle.entry_time is None and (
+                road_id.startswith(junction_prefix) or road_id == outgoing
+            ):
+                vehicle.entry_time = now
+                self._held.discard(vehicle.id)
+            if (
+                vehicle.exit_time is None
+                and road_id == outgoing
+                and float(conn.vehicle.getLanePosition(vehicle.id)) >= vehicle.length
+            ):
+                vehicle.exit_time = now
+
+    def is_done(self) -> bool:
+        """Whether every vehicle has left the network; raises ``SumoError`` if not running."""
+        conn = self._require_running()
+        with self._traci_errors("checking whether the simulation is done"):
+            return int(conn.simulation.getMinExpectedNumber()) == 0
+
+    # --- Reading vehicles ----------------------------------------------------------
+
+    def waiting_vehicles(self) -> list[Vehicle]:
+        """Cars on an incoming lane that have not entered ``J`` yet, as ``Vehicle`` objects.
+
+        Only cars within ``config.control_zone_length`` of the stop line are returned when
+        it is set. Each car keeps its frozen ``arrival_time`` and its ``crossing_time``.
+
+        Returns:
+            The vehicles sorted by ``(arrival_time, id)``.
+
+        Raises:
+            SumoError: If SUMO is not running or a TraCI call fails.
+        """
+        conn = self._require_running()
+        zone = self._config.control_zone_length
+        vehicles: list[Vehicle] = []
+        with self._traci_errors("reading the waiting vehicles"):
+            for lane in LANES:
+                lane_id = _lane_id(INCOMING_EDGES[lane])
+                for veh_id in conn.lane.getLastStepVehicleIDs(lane_id):
+                    tracked = self._vehicles.get(veh_id)
+                    if tracked is None or tracked.entry_time is not None:
+                        continue
+                    if zone is not None:
+                        remaining = self._lane_lengths[lane] - float(
+                            conn.vehicle.getLanePosition(veh_id)
+                        )
+                        if remaining > zone:
+                            continue
+                    vehicles.append(
+                        Vehicle(
+                            id=veh_id,
+                            lane=lane,
+                            movement="straight",
+                            arrival_time=tracked.arrival_time,
+                            crossing_time=tracked.crossing_time,
+                        )
+                    )
+        return sorted(vehicles, key=lambda v: (v.arrival_time, v.id))
+
+    def junction_vehicles(self) -> list[str]:
+        """Sorted IDs of the cars inside junction ``J``; raises ``SumoError`` if not running."""
+        self._require_running()
+        vehicles = self._vehicles.values()
+        return sorted(v.id for v in vehicles if v.entry_time is not None and v.exit_time is None)
+
+    # --- Controlling vehicles ------------------------------------------------------
+
+    def hold_vehicle(self, veh_id: str) -> bool:
+        """Make a car stop ``config.stop_margin`` before the end of its incoming lane.
+
+        Args:
+            veh_id: ID of a recorded car.
+
+        Returns:
+            ``True`` if the car is held (also when it already was), ``False`` if it is not
+            recorded, not on its incoming lane, or SUMO refused the stop.
+
+        Raises:
+            SumoError: If SUMO is not running or terminated unexpectedly.
+        """
+        conn = self._require_running()
+        if veh_id in self._held:
+            return True
+        tracked = self._vehicles.get(veh_id)
+        if tracked is None:
+            return False
+        edge = INCOMING_EDGES[tracked.lane]
+        with self._traci_errors(f"holding vehicle {veh_id!r}"):
+            try:
+                if conn.vehicle.getRoadID(veh_id) != edge:
+                    return False
+                conn.vehicle.setStop(
+                    veh_id,
+                    edge,
+                    pos=self._stop_pos(tracked.lane),
+                    laneIndex=0,
+                    duration=HOLD_DURATION,
+                )
+            except self._traci_error as exc:
+                logger.debug("could not hold vehicle %r: %s", veh_id, exc)
+                return False
+        self._held.add(veh_id)
+        return True
+
+    def release_vehicle(self, veh_id: str) -> None:
+        """Let a car go: resume or cancel its hold, then give speed control back to SUMO.
+
+        Args:
+            veh_id: ID of the car; nothing is sent to SUMO if it is not recorded or no
+                longer on its incoming lane.
+
+        Raises:
+            SumoError: If SUMO is not running or terminated unexpectedly.
+        """
+        conn = self._require_running()
+        tracked = self._vehicles.get(veh_id)
+        with self._traci_errors(f"releasing vehicle {veh_id!r}"):
+            try:
+                if tracked is None:
+                    self._held.discard(veh_id)
+                    return
+                edge = INCOMING_EDGES[tracked.lane]
+                if conn.vehicle.getRoadID(veh_id) != edge:
+                    self._held.discard(veh_id)
+                    return
+                if veh_id in self._held:
+                    if conn.vehicle.isStopped(veh_id):
+                        conn.vehicle.resume(veh_id)
+                    else:
+                        conn.vehicle.setStop(
+                            veh_id,
+                            edge,
+                            pos=self._stop_pos(tracked.lane),
+                            laneIndex=0,
+                            duration=0.0,
+                        )
+                    self._held.discard(veh_id)
+                conn.vehicle.setSpeed(veh_id, -1.0)
+            except self._traci_error as exc:
+                self._held.discard(veh_id)
+                logger.debug("ignored TraCI error while releasing vehicle %r: %s", veh_id, exc)
+
+    def set_vehicle_speed(self, veh_id: str, speed: float) -> None:
+        """Impose a car's speed (m/s); ``-1.0`` gives speed control back to SUMO.
+
+        Args:
+            veh_id: ID of the car.
+            speed: Finite speed ``>= 0.0``, or ``-1.0``.
+
+        Raises:
+            SumoError: If SUMO is not running or the TraCI call fails.
+            ValueError: If ``speed`` is not finite and ``>= 0.0`` or ``-1.0`` (the message
+                names ``speed``).
+        """
+        conn = self._require_running()
+        if not _is_real(speed) or not math.isfinite(speed) or (speed < 0.0 and speed != -1.0):
+            raise ValueError(f"speed must be finite and >= 0.0, or -1.0, got {speed!r}")
+        with self._traci_errors(f"setting the speed of vehicle {veh_id!r}"):
+            conn.vehicle.setSpeed(veh_id, float(speed))
+
+    # --- Raw KPI observations ------------------------------------------------------
+
+    def vehicle_records(self) -> list[VehicleRecord]:
+        """All recorded cars sorted by ``(arrival_time, id)``; also readable after ``close()``."""
+        records = [vehicle.to_record() for vehicle in self._vehicles.values()]
+        return sorted(records, key=lambda r: (r.arrival_time, r.id))
+
+    def queue_records(self) -> list[tuple[float, str, int]]:
+        """Copy of all ``(time, lane, queue_length)`` samples; also readable after ``close()``."""
+        return list(self._queue_log)
