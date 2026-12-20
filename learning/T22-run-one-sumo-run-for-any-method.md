@@ -137,8 +137,7 @@ trace("build_network", lambda a, k, o: print(f"build_network({short(a[0])}, {a[1
 trace(
     "generate_batch",
     lambda a, k, o: print(
-        f"generate_batch{a} -> "
-        + str([(v.id, v.lane, v.arrival_time, v.crossing_time) for v in o])
+        f"generate_batch{a} -> " + str([(v.id, v.lane, v.arrival_time, v.crossing_time) for v in o])
     ),
 )
 trace("write_routes", lambda a, k, o: print(f"write_routes -> {short(o)}"))
@@ -177,11 +176,16 @@ for method in ("ga", "traffic_lights"):
             print(
                 "  vehicles.csv:",
                 row["id"],
-                "arrival", row["arrival_time"],
-                "crossing", row["crossing_time"],
-                "planned", row["planned_entry_time"] or "-",
-                "entry", row["entry_time"],
-                "exit", row["exit_time"],
+                "arrival",
+                row["arrival_time"],
+                "crossing",
+                row["crossing_time"],
+                "planned",
+                row["planned_entry_time"] or "-",
+                "entry",
+                row["entry_time"],
+                "exit",
+                row["exit_time"],
             )
     with (log_dir / "decisions.csv").open(encoding="utf-8", newline="") as fh:
         for line in fh.read().splitlines():
