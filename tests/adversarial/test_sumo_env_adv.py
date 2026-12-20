@@ -291,7 +291,9 @@ class MockConnection:
                 return frame.halting.get(lane, 0)
             if name == "lane.getLastStepVehicleIDs":  # back to front, as SUMO lists them
                 edge = INCOMING_EDGES[lane]
-                on_lane = sorted((pos, veh) for veh, (road, pos) in frame.cars.items() if road == edge)
+                on_lane = sorted(
+                    (pos, veh) for veh, (road, pos) in frame.cars.items() if road == edge
+                )
                 return tuple(veh for _, veh in on_lane)
             raise AssertionError(f"the mocked TraCI does not implement {name}")
         simulation = {
@@ -865,7 +867,3 @@ def test_sumo_hold_too_close_to_brake_returns_false_and_car_crosses_on_time(
     (record,) = env.vehicle_records()
     assert record.entry_time is not None and record.exit_time is not None
     assert record.entry_time <= record.arrival_time + STEP_LENGTH + 1e-6  # no stop on the way
-
-
-
-
