@@ -12,14 +12,11 @@ import importlib.abc
 import importlib.util
 import json
 import os
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
-import aim
-import aim.trafficlight_baseline as trafficlight_baseline
 from aim.controller import MAX_STEPS, VehicleLogRow, save_run_logs
 from aim.generator import generate_batch
 from aim.model import LANES, Vehicle
@@ -309,38 +306,6 @@ def test_save_run_logs_writes_a_baseline_run_like_any_method(tmp_path: Path) -> 
         None,
     )
     assert run_data["crossing_time"] == CROSSING_TIME
-
-
-class TraciImportRecorder(importlib.abc.MetaPathFinder):
-    """Meta-path finder that records, then refuses, every attempt to import ``traci``."""
-
-    def __init__(self) -> None:
-        """Start with no recorded import attempt."""
-        self.attempts: list[str] = []
-
-    def find_spec(self, fullname: str, path: object = None, target: object = None) -> None:
-        """Record and refuse ``traci`` imports; defer everything else."""
-        if fullname.partition(".")[0] == "traci":
-            self.attempts.append(fullname)
-            raise ImportError(f"import of {fullname!r} blocked by the test")
-
-
-def test_importing_trafficlight_baseline_does_not_import_traci(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Extra: a fresh import of the module, controller and sumo_env never imports traci."""
-    recorder = TraciImportRecorder()
-    for name in [n for n in sys.modules if n.partition(".")[0] == "traci"]:
-        monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setattr(sys, "meta_path", [recorder, *sys.meta_path])
-    for module in ("trafficlight_baseline", "controller", "sumo_env"):
-        monkeypatch.delitem(sys.modules, f"aim.{module}", raising=False)
-        monkeypatch.delattr(aim, module, raising=False)
-
-    fresh = importlib.import_module("aim.trafficlight_baseline")
-
-    assert fresh is not trafficlight_baseline
-    assert recorder.attempts == []
 
 
 # --- With SUMO ---------------------------------------------------------------

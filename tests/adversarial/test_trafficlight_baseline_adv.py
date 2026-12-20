@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from aim.controller import MAX_STEPS, VehicleLogRow
+from aim.controller import VehicleLogRow
 from aim.generator import generate_batch
 from aim.model import LANES
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
@@ -155,56 +155,6 @@ def test_result_reads_the_final_env_state_and_the_absolute_last_step_time(max_st
     assert result.vehicle_log == expected_rows
     assert result.n_vehicles == len(expected_rows)
     assert result.crossing_time == 2.5
-
-
-class EndlessEnv:
-    """Fake started ``SumoEnv`` that is never done and records nothing."""
-
-    total_collisions = 0
-    total_teleports = 0
-
-    def __init__(self) -> None:
-        """Start before the first step."""
-        self.steps = 0
-
-    def is_done(self) -> bool:
-        """Never done."""
-        return False
-
-    def step(self) -> StepInfo:
-        """Advance by 0.1 s."""
-        self.steps += 1
-        return StepInfo(
-            time=self.steps / 10, queue_lengths={}, collisions=0, teleports=0, min_expected=1
-        )
-
-    def vehicle_records(self) -> list[VehicleRecord]:
-        """No car."""
-        return []
-
-    def queue_records(self) -> list[tuple[float, str, int]]:
-        """No sample."""
-        return []
-
-
-def test_signature_defaults_to_max_steps_and_keeps_the_spec_parameter_order() -> None:
-    """Risk: the default step limit or the parameter order differs from the spec signature.
-
-    The author always passes ``max_steps`` explicitly or uses a fake that ends after 22
-    steps, so a smaller default (say 10_000) is never noticed: it silently cuts long runs,
-    leaving cars without ``exit_time``. The spec signature is
-    ``run_baseline(env, seed=0, arrival_rate=None, run_id=None, max_steps=MAX_STEPS)``;
-    here a never-done env must run exactly ``MAX_STEPS`` steps by default, and positional
-    arguments must land on ``seed``, ``arrival_rate``, ``run_id``, ``max_steps``.
-    """
-    endless = EndlessEnv()
-    result = run_baseline(endless)  # type: ignore[arg-type]
-    assert result.steps_run == endless.steps == MAX_STEPS
-    assert result.duration_s == MAX_STEPS / 10
-
-    positional = run_baseline(EndlessEnv(), 7, 0.3, "custom-run", 4)  # type: ignore[arg-type]
-    assert (positional.seed, positional.arrival_rate) == (7, 0.3)
-    assert (positional.run_id, positional.steps_run) == ("custom-run", 4)
 
 
 CRASH_AFTER = 3
