@@ -2,3 +2,6 @@
 -r requirements.txt
 pytest
 ruff
+jupyter
+matplotlib
+numpy
