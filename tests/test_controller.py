@@ -1,16 +1,22 @@
-"""Tests for aim.controller constants, config, records, ready_vehicles and solve_snapshot.
+"""Tests for aim.controller: config, records, ready times, solver, control loop and logs.
 
-Covers specs/controller.md#constants-and-configuration, #result-and-log-records,
-#ready-times and #snapshot-solver. None of these tests needs SUMO or traci.
+Covers specs/controller.md. Unit tests run without SUMO or traci using a fake SumoEnv;
+end-to-end integration tests are marked ``@pytest.mark.sumo``.
 """
 
+import csv
 import dataclasses
 import importlib
 import importlib.abc
+import importlib.util
 import itertools
+import json
 import math
+import os
 import random
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -30,12 +36,17 @@ from aim.controller import (
     RunResult,
     VehicleLogRow,
     ready_vehicles,
+    run_controller,
+    save_run_logs,
     solve_snapshot,
 )
 from aim.encoding import decode
 from aim.fitness import SWITCH_TIME
 from aim.ga import GAConfig, GAResult, run_ga
+from aim.generator import generate_batch
 from aim.model import Vehicle, lane_queues
+from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
+from aim.sumo_network import build_network, find_netconvert, write_routes, write_sumocfg
 
 
 def car(id: str, arrival: float, crossing: float = 2.0) -> Vehicle:
@@ -579,15 +590,581 @@ def test_solve_snapshot_hybrid_switches_between_brute_force_and_ga(
 
 
 def test_importing_controller_does_not_import_traci(monkeypatch: pytest.MonkeyPatch) -> None:
-    """AC8: a fresh import of aim.controller never tries to import traci."""
+    """AC8: a fresh import of aim.controller (and aim.sumo_env) never tries to import traci."""
     recorder = TraciImportRecorder()
     for name in [n for n in sys.modules if n.partition(".")[0] == "traci"]:
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.setattr(sys, "meta_path", [recorder, *sys.meta_path])
     monkeypatch.delitem(sys.modules, "aim.controller")
+    monkeypatch.delitem(sys.modules, "aim.sumo_env", raising=False)
     monkeypatch.delattr(aim, "controller", raising=False)
+    monkeypatch.delattr(aim, "sumo_env", raising=False)
 
     fresh = importlib.import_module("aim.controller")
 
     assert fresh is not controller
     assert recorder.attempts == []
+
+
+# --- Fake SumoEnv for control-loop unit tests --------------------------------
+
+
+@dataclasses.dataclass
+class FakeCar:
+    """One scripted vehicle in ``FakeSumoEnv``."""
+
+    vehicle: Vehicle
+    detect_time: float
+    passing_time: float = 2.0
+    holdable: bool = True
+    entry_time: float | None = None
+    exit_time: float | None = None
+    held: bool = False
+    released_at: float | None = None
+    detected: bool = False
+
+
+class FakeSumoEnv:
+    """Minimal deterministic test double matching ``SumoEnv``'s public interface."""
+
+    def __init__(
+        self,
+        cars: list[FakeCar],
+        *,
+        step_length: float = 0.1,
+        start_time: float = 0.0,
+        is_running: bool = True,
+        collisions: int = 0,
+        teleports: int = 0,
+        extra_junction_cars: dict[str, tuple[str, float]] | None = None,
+    ) -> None:
+        self._cars = {c.vehicle.id: c for c in cars}
+        self._step_length = step_length
+        self._time = start_time
+        self._running = is_running
+        self._total_collisions = collisions
+        self._total_teleports = teleports
+        # Maps veh_id -> (lane, clear_time) for external vehicles occupying J.
+        self._extra_junction = dict(extra_junction_cars or {})
+        self._queue_log: list[tuple[float, str, int]] = []
+        self.start_calls = 0
+        self.close_calls = 0
+        self.hold_calls: list[tuple[float, str, bool]] = []
+        self.release_calls: list[tuple[float, str, list[str]]] = []
+
+    def _require_running(self) -> None:
+        if not self._running:
+            raise SumoError("FakeSumoEnv is not running")
+
+    def start(self) -> None:
+        self.start_calls += 1
+        self._running = True
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self._running = False
+
+    @property
+    def total_collisions(self) -> int:
+        return self._total_collisions
+
+    @property
+    def total_teleports(self) -> int:
+        return self._total_teleports
+
+    def is_done(self) -> bool:
+        self._require_running()
+        cars_done = all(c.exit_time is not None for c in self._cars.values())
+        extra_done = all(
+            self._time + 1e-9 >= clear_t for _, clear_t in self._extra_junction.values()
+        )
+        return cars_done and extra_done
+
+    def step(self) -> StepInfo:
+        self._require_running()
+        self._time = round(self._time + self._step_length, 6)
+        t = self._time
+
+        for car_state in self._cars.values():
+            if not car_state.detected and t + 1e-9 >= car_state.detect_time:
+                car_state.detected = True
+
+            if car_state.detected and car_state.entry_time is None and not car_state.held:
+                earliest = car_state.vehicle.arrival_time
+                if car_state.released_at is not None:
+                    earliest = max(earliest, car_state.released_at)
+                if t + 1e-9 >= earliest:
+                    car_state.entry_time = t
+
+            if (
+                car_state.entry_time is not None
+                and car_state.exit_time is None
+                and t + 1e-9 >= car_state.entry_time + car_state.passing_time
+            ):
+                car_state.exit_time = t
+
+        queue_lengths = {
+            lane: sum(
+                1
+                for c in self._cars.values()
+                if c.detected and c.entry_time is None and c.held and c.vehicle.lane == lane
+            )
+            for lane in ("L", "U")
+        }
+        for lane in ("L", "U"):
+            self._queue_log.append((t, lane, queue_lengths[lane]))
+
+        remaining = sum(1 for c in self._cars.values() if c.exit_time is None)
+        return StepInfo(
+            time=t,
+            queue_lengths=queue_lengths,
+            collisions=0,
+            teleports=0,
+            min_expected=remaining,
+        )
+
+    def waiting_vehicles(self) -> list[Vehicle]:
+        self._require_running()
+        waiting = [c.vehicle for c in self._cars.values() if c.detected and c.entry_time is None]
+        return sorted(waiting, key=lambda v: (v.arrival_time, v.id))
+
+    def junction_vehicles(self) -> list[str]:
+        self._require_running()
+        active = [
+            c.vehicle.id
+            for c in self._cars.values()
+            if c.entry_time is not None and c.exit_time is None
+        ]
+        for vid, (_, clear_t) in self._extra_junction.items():
+            if self._time + 1e-9 < clear_t:
+                active.append(vid)
+        return sorted(active)
+
+    def hold_vehicle(self, veh_id: str) -> bool:
+        self._require_running()
+        car_state = self._cars.get(veh_id)
+        if car_state is None or not car_state.holdable or car_state.entry_time is not None:
+            self.hold_calls.append((self._time, veh_id, False))
+            return False
+        car_state.held = True
+        self.hold_calls.append((self._time, veh_id, True))
+        return True
+
+    def release_vehicle(self, veh_id: str) -> None:
+        self._require_running()
+        self.release_calls.append((self._time, veh_id, self.junction_vehicles()))
+        car_state = self._cars.get(veh_id)
+        if car_state is not None:
+            car_state.held = False
+            car_state.released_at = self._time
+
+    def vehicle_records(self) -> list[VehicleRecord]:
+        records = [
+            VehicleRecord(
+                id=c.vehicle.id,
+                lane=c.vehicle.lane,
+                movement=c.vehicle.movement,
+                arrival_time=c.vehicle.arrival_time,
+                crossing_time=c.vehicle.crossing_time,
+                entry_time=c.entry_time,
+                exit_time=c.exit_time,
+            )
+            for c in self._cars.values()
+            if c.detected
+        ]
+        for vid, (lane, clear_t) in self._extra_junction.items():
+            records.append(
+                VehicleRecord(
+                    id=vid,
+                    lane=lane,
+                    movement="straight",
+                    arrival_time=0.0,
+                    crossing_time=2.0,
+                    entry_time=0.0,
+                    exit_time=clear_t if self._time + 1e-9 >= clear_t else None,
+                )
+            )
+        return sorted(records, key=lambda r: (r.arrival_time, r.id))
+
+    def queue_records(self) -> list[tuple[float, str, int]]:
+        return list(self._queue_log)
+
+
+# --- run_controller (fake SumoEnv) -------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_solver"),
+    [("ga", "ga"), ("hybrid", "brute_force")],
+)
+def test_run_controller_worked_example_ga_and_hybrid(method: str, expected_solver: str) -> None:
+    """T18 AC1: worked example triggers 3 replans, platoons L1+L2, holds U1, records plan times."""
+    cars = [
+        FakeCar(car("L1", 10.0), detect_time=0.4, passing_time=2.0),
+        FakeCar(car("U1", 10.5), detect_time=0.7, passing_time=2.0),
+        FakeCar(car("L2", 11.0), detect_time=1.0, passing_time=2.4),  # exits at 13.4
+    ]
+    env = FakeSumoEnv(cars)
+    cfg = ControllerConfig(
+        method=method,
+        switch_time=1.0,
+        release_lead_time=3.0,
+        switch_clearance_s=0.0,
+        seed=0,
+    )
+
+    result = run_controller(env, cfg)  # type: ignore[arg-type]
+
+    assert [d.n_cars for d in result.decision_log] == [1, 2, 3]
+    assert [d.code for d in result.decision_log] == ["L", "LU", "LLU"]
+    assert all(d.solver == expected_solver for d in result.decision_log)
+
+    # Release order: L1 at 7.0, L2 platooned at 8.0, U1 held until L2 clears J at 13.4.
+    assert [(t, vid) for t, vid, _ in env.release_calls] == [
+        (7.0, "L1"),
+        (8.0, "L2"),
+        (13.4, "U1"),
+    ]
+
+    # vehicle_log sorted by (arrival_time, id) with exact planned_entry_time from the last plan.
+    assert [row.id for row in result.vehicle_log] == ["L1", "U1", "L2"]
+    planned = {row.id: row.planned_entry_time for row in result.vehicle_log}
+    assert planned == {
+        "L1": pytest.approx(10.0),
+        "L2": pytest.approx(12.0),
+        "U1": pytest.approx(15.0),
+    }
+    assert result.n_vehicles == 3
+    assert result.collisions == 0
+    assert result.teleports == 0
+
+
+@pytest.mark.parametrize(
+    ("method", "expected_code", "expected_planned"),
+    [
+        ("ga", "LU", {"L2": 21.0, "U1": 24.0}),
+        ("hybrid", "LU", {"L2": 21.0, "U1": 24.0}),
+        ("fcfs", "UL", {"U1": 22.0, "L2": 25.0}),
+    ],
+)
+def test_run_controller_mid_run_replan_from_committed_car_in_junction(
+    method: str, expected_code: str, expected_planned: dict[str, float]
+) -> None:
+    """T18 AC2: mid-run replan uses committed car in J (last_lane='L', free_at=21.0)."""
+    # L1 detected at 15.0, released at 16.0, enters J at 19.0, still in J at 20.0 (exits at 21.5).
+    cars = [
+        FakeCar(car("L1", 19.0), detect_time=15.0, passing_time=2.5),
+        FakeCar(car("U1", 20.5), detect_time=20.0, passing_time=2.0),
+        FakeCar(car("L2", 21.0), detect_time=20.0, passing_time=2.0),
+    ]
+    env = FakeSumoEnv(cars, start_time=14.9)
+    cfg = ControllerConfig(method=method, switch_time=1.0, release_lead_time=3.0, seed=0)
+
+    result = run_controller(env, cfg)  # type: ignore[arg-type]
+
+    # First replan at 15.0 (before any car crossed: state (None, None)), second at 20.0.
+    assert len(result.decision_log) == 2
+    assert result.decision_log[0].time == pytest.approx(15.0)
+    assert result.decision_log[0].code == "L"
+    assert result.decision_log[1].time == pytest.approx(20.0)
+    assert result.decision_log[1].code == expected_code
+
+    released_order = [vid for _, vid, _ in env.release_calls]
+    if method in ("ga", "hybrid"):
+        assert released_order == ["L1", "L2", "U1"]
+    else:
+        assert released_order == ["L1", "U1", "L2"]
+
+    by_id = {row.id: row for row in result.vehicle_log}
+    assert by_id["L1"].planned_entry_time == pytest.approx(19.0)
+    for vid, expected_t in expected_planned.items():
+        assert by_id[vid].planned_entry_time == pytest.approx(expected_t)
+    # Original arrival_time is preserved in vehicle_log (never overwritten by ready time).
+    assert by_id["U1"].arrival_time == pytest.approx(20.5)
+    assert by_id["L2"].arrival_time == pytest.approx(21.0)
+
+
+def test_run_controller_mid_run_uses_last_crossed_and_ready_lead_time() -> None:
+    """T18 AC2: with no committed car, state comes from last_crossed; lead-time uses ready time."""
+    # L1 enters at 19.0, exits at 19.8 -> committed_order empty at 20.0, last_crossed=('L', 21.0).
+    # L2 arrives at 20.2 but ready time is 21.0; with lead=0.5 it waits until 20.5 (not 20.0).
+    cars = [
+        FakeCar(car("L1", 19.0), detect_time=15.0, passing_time=0.8),
+        FakeCar(car("U1", 20.5), detect_time=20.0, passing_time=1.0),
+        FakeCar(car("L2", 20.2), detect_time=20.0, passing_time=1.0),
+    ]
+    env = FakeSumoEnv(cars, start_time=14.9)
+    cfg = ControllerConfig(method="hybrid", switch_time=1.0, release_lead_time=0.5, seed=0)
+
+    result = run_controller(env, cfg)  # type: ignore[arg-type]
+
+    assert result.decision_log[1].code == "LU"
+    release_times = {vid: t for t, vid, _ in env.release_calls}
+    assert release_times["L2"] == pytest.approx(20.5)
+    by_id = {row.id: row for row in result.vehicle_log}
+    assert by_id["L2"].arrival_time == pytest.approx(20.2)
+    assert by_id["L2"].planned_entry_time == pytest.approx(21.0)
+
+
+def test_run_controller_safety_interlock_and_switch_clearance() -> None:
+    """T18 AC3: interlock blocks opposite lane while busy and enforces switch_clearance_s."""
+    cars = [
+        FakeCar(car("L1", 2.0), detect_time=0.5, passing_time=2.0),  # clears at 4.0
+        FakeCar(car("U1", 2.5), detect_time=0.5, passing_time=2.0),  # wait >= 4.0 + 1.5 = 5.5
+        FakeCar(car("L2", 6.0), detect_time=5.0, passing_time=1.5),  # wait >= U1 exit + 1.5
+    ]
+    env = FakeSumoEnv(cars)
+    cfg = ControllerConfig(
+        method="fcfs",
+        switch_time=1.0,
+        release_lead_time=3.0,
+        switch_clearance_s=1.5,
+    )
+
+    result = run_controller(env, cfg)  # type: ignore[arg-type]
+
+    # Never two releases from different lanes at the same step.
+    by_time: dict[float, set[str]] = {}
+    for t, vid, in_j in env.release_calls:
+        lane = vid[0]
+        by_time.setdefault(t, set()).add(lane)
+        assert all(j_vid[0] == lane for j_vid in in_j)
+    assert all(len(lanes) == 1 for lanes in by_time.values())
+
+    records = {r.id: r for r in result.vehicle_log}
+    release_t = {vid: t for t, vid, _ in env.release_calls}
+    assert records["L1"].exit_time is not None
+    assert records["U1"].exit_time is not None
+    assert release_t["U1"] >= records["L1"].exit_time + 1.5 - 1e-9
+    assert release_t["L2"] >= records["U1"].exit_time + 1.5 - 1e-9
+
+    # An external vehicle occupying J from lane U blocks releasing lane L until J is empty.
+    env_blocked = FakeSumoEnv(
+        [FakeCar(car("L1", 1.0), detect_time=0.2, passing_time=1.0)],
+        extra_junction_cars={"U_ext": ("U", 3.0)},
+    )
+    run_controller(env_blocked, ControllerConfig(method="fcfs", release_lead_time=3.0))  # type: ignore[arg-type]
+    assert env_blocked.release_calls[0][0] == pytest.approx(3.0)
+    assert env_blocked.release_calls[0][2] == []
+
+
+def test_run_controller_committed_never_reheld_and_quiet_steps_do_not_replan() -> None:
+    """T18 AC4: committed/unholdable cars are never re-held; quiet steps trigger no replan."""
+    cars = [
+        FakeCar(car("L1", 1.0), detect_time=0.2, passing_time=2.0, holdable=False),
+        FakeCar(car("L2", 4.0), detect_time=0.5, passing_time=2.0),
+        FakeCar(car("U1", 8.0), detect_time=5.0, passing_time=2.0),
+    ]
+    env = FakeSumoEnv(cars)
+    cfg = ControllerConfig(method="fcfs", release_lead_time=3.0)
+
+    result = run_controller(env, cfg)  # type: ignore[arg-type]
+
+    # Each car is passed to hold_vehicle exactly once on first detection, never again.
+    held_ids = [vid for _, vid, _ in env.hold_calls]
+    assert held_ids == ["L1", "L2", "U1"]
+    assert env.hold_calls[0][2] is False  # L1 unholdable -> immediately committed
+
+    # Replans happen only at t=0.5 (L2) and t=5.0 (U1); L1 was committed, quiet steps skip replan.
+    assert [d.time for d in result.decision_log] == [pytest.approx(0.5), pytest.approx(5.0)]
+    assert result.steps_run > 20
+
+
+def test_run_controller_defaults_lifecycle_errors_max_steps_empty_and_ga_config() -> None:
+    """T18 AC5: config=None, run_id, no start/close, SumoError, max_steps, 0-step and ga_config."""
+    # Stopped env raises SumoError without calling start/close.
+    stopped_env = FakeSumoEnv([], is_running=False)
+    with pytest.raises(SumoError):
+        run_controller(stopped_env)  # type: ignore[arg-type]
+    assert stopped_env.start_calls == 0 and stopped_env.close_calls == 0
+
+    # 0-step / 0-vehicle run with config=None.
+    empty_env = FakeSumoEnv([])
+    empty_res = run_controller(empty_env)  # type: ignore[arg-type]
+    assert empty_env.start_calls == 0 and empty_env.close_calls == 0
+    assert empty_res.run_id == "fcfs-s0"
+    assert empty_res.method == "fcfs"
+    assert empty_res.duration_s == 0.0
+    assert empty_res.steps_run == 0
+    assert empty_res.n_vehicles == 0
+    assert empty_res.crossing_time is None
+    assert empty_res.ga_config is None
+    assert empty_res.vehicle_log == []
+    assert empty_res.decision_log == []
+
+    # max_steps stops early.
+    long_env = FakeSumoEnv([FakeCar(car("L1", 50.0), detect_time=0.2)])
+    capped = run_controller(long_env, ControllerConfig(max_steps=5, run_id="capped"))  # type: ignore[arg-type]
+    assert capped.run_id == "capped"
+    assert capped.steps_run == 5
+    assert capped.duration_s == pytest.approx(0.5)
+
+    # ga_config is asdict of effective base GAConfig for ga/hybrid, None for fcfs.
+    base_ga = GAConfig(pop_size=14, generations=9, seed=999, switch_time=7.0)
+    expected_eff = asdict(
+        dataclasses.replace(base_ga, objective="average_waiting_time", switch_time=1.5, seed=4)
+    )
+    for method in ("ga", "hybrid"):
+        res = run_controller(
+            FakeSumoEnv([]),  # type: ignore[arg-type]
+            ControllerConfig(
+                method=method,
+                objective="average_waiting_time",
+                switch_time=1.5,
+                seed=4,
+                ga_config=base_ga,
+            ),
+        )
+        assert res.run_id == f"{method}-s4"
+        assert res.ga_config == expected_eff
+
+    fcfs_res = run_controller(
+        FakeSumoEnv([]),  # type: ignore[arg-type]
+        ControllerConfig(method="fcfs", ga_config=base_ga),
+    )
+    assert fcfs_res.ga_config is None
+
+
+# --- save_run_logs -----------------------------------------------------------
+
+
+def test_save_run_logs_writes_exact_schema_handles_none_and_overwrites(tmp_path: Path) -> None:
+    """T18 AC6: exact columns/keys, None -> '' / null, overwrites cleanly without duplicates."""
+    result = RunResult(
+        run_id="hybrid-s2",
+        method="hybrid",
+        seed=2,
+        arrival_rate=None,
+        n_vehicles=2,
+        duration_s=15.4,
+        steps_run=154,
+        collisions=0,
+        teleports=0,
+        objective="clearing_time",
+        switch_time=1.0,
+        crossing_time=2.0,
+        ga_config=asdict(GAConfig(seed=2)),
+        vehicle_log=[
+            VehicleLogRow("hybrid-s2", "L1", "L", "straight", 10.0, 2.0, 10.0, 10.1, 12.1),
+            VehicleLogRow("hybrid-s2", "U1", "U", "straight", 10.5, 2.0, None, None, None),
+        ],
+        queue_log=[(0.1, "L", 0), (0.1, "U", 1)],
+        decision_log=[DecisionRecord("hybrid-s2", 0.4, 2, "brute_force", "LU", 0.0005)],
+    )
+
+    out_root = tmp_path / "nested" / "sumo_output"
+    paths = save_run_logs(result, out_root)
+    assert set(paths) == {"vehicles", "queues", "decisions", "run"}
+    assert all(p.parent == out_root / "hybrid-s2" and p.is_file() for p in paths.values())
+
+    # Repeat call must overwrite cleanly without duplicating rows.
+    paths_second = save_run_logs(result, out_root)
+    assert paths_second == paths
+
+    with paths["vehicles"].open(encoding="utf-8", newline="") as fh:
+        v_rows = list(csv.reader(fh))
+    assert v_rows == [
+        [
+            "run_id",
+            "id",
+            "lane",
+            "movement",
+            "arrival_time",
+            "crossing_time",
+            "planned_entry_time",
+            "entry_time",
+            "exit_time",
+        ],
+        ["hybrid-s2", "L1", "L", "straight", "10.0", "2.0", "10.0", "10.1", "12.1"],
+        ["hybrid-s2", "U1", "U", "straight", "10.5", "2.0", "", "", ""],
+    ]
+
+    with paths["queues"].open(encoding="utf-8", newline="") as fh:
+        q_rows = list(csv.reader(fh))
+    assert q_rows == [
+        ["run_id", "time", "lane", "queue_length"],
+        ["hybrid-s2", "0.1", "L", "0"],
+        ["hybrid-s2", "0.1", "U", "1"],
+    ]
+
+    with paths["decisions"].open(encoding="utf-8", newline="") as fh:
+        d_rows = list(csv.reader(fh))
+    assert d_rows == [
+        ["run_id", "time", "n_cars", "solver", "code", "decision_time_s"],
+        ["hybrid-s2", "0.4", "2", "brute_force", "LU", "0.0005"],
+    ]
+
+    raw_json = paths["run"].read_text(encoding="utf-8")
+    assert '"arrival_rate": null' in raw_json
+    run_data = json.loads(raw_json)
+    assert list(run_data.keys()) == [
+        "run_id",
+        "method",
+        "seed",
+        "arrival_rate",
+        "n_vehicles",
+        "duration_s",
+        "collisions",
+        "teleports",
+        "objective",
+        "switch_time",
+        "crossing_time",
+        "ga_config",
+    ]
+    assert run_data["arrival_rate"] is None
+    assert run_data["n_vehicles"] == 2
+    assert run_data["ga_config"] == asdict(GAConfig(seed=2))
+
+
+# --- SUMO integration tests --------------------------------------------------
+
+
+def _sumo_available() -> bool:
+    """Return whether sumo, netconvert and traci are all installed."""
+    try:
+        find_sumo()
+        find_netconvert()
+    except FileNotFoundError:
+        return False
+    sumo_home = os.environ.get("SUMO_HOME", "")
+    in_tools = bool(sumo_home) and (Path(sumo_home) / "tools" / "traci").is_dir()
+    return in_tools or importlib.util.find_spec("traci") is not None
+
+
+requires_sumo = pytest.mark.skipif(
+    not _sumo_available(), reason="SUMO (sumo and netconvert) or traci is not installed"
+)
+
+
+@pytest.mark.sumo
+@requires_sumo
+@pytest.mark.parametrize("method", METHODS)
+def test_sumo_run_controller_and_save_run_logs(method: str, tmp_path: Path) -> None:
+    """T18 AC7: fcfs, ga and hybrid run cleanly in SUMO with zero collisions and valid logs."""
+    scenario_dir = tmp_path / "scenario"
+    vehicles = generate_batch(6, seed=1, arrival_rate=0.25)
+    net_path = build_network(scenario_dir)
+    rou_path = write_routes(vehicles, scenario_dir / "crossing.rou.xml")
+    cfg_path = write_sumocfg(net_path, rou_path, scenario_dir / "crossing.sumocfg")
+
+    ctrl_cfg = ControllerConfig(
+        method=method,
+        seed=1,
+        arrival_rate=0.25,
+        ga_config=GAConfig(pop_size=15, generations=20, patience=10),
+    )
+
+    with SumoEnv(SumoEnvConfig(sumocfg=cfg_path)) as env:
+        result = run_controller(env, ctrl_cfg)
+
+    assert result.collisions == 0
+    assert result.teleports == 0
+    assert result.n_vehicles == len(vehicles)
+    assert len(result.decision_log) >= 1
+    for row in result.vehicle_log:
+        assert row.entry_time is not None and row.exit_time is not None
+        assert row.entry_time < row.exit_time
+
+    paths = save_run_logs(result, tmp_path / "sumo_output")
+    for path in paths.values():
+        assert path.is_file() and path.stat().st_size > 0

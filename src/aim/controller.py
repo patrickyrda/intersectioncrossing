@@ -1,22 +1,27 @@
-"""Passing-order controller: configuration, records, ready times and snapshot solver.
+"""Passing-order controller: configuration, records, ready times, solver, loop and logs.
 
-See ``specs/controller.md``. This module never imports ``traci``: everything here
-runs purely on ``aim`` data structures without SUMO installed.
+See ``specs/controller.md``. This module never imports ``traci``: it talks to SUMO
+exclusively through ``SumoEnv``'s public methods, so every pure helper and the control
+loop itself can be unit-tested without SUMO installed.
 """
 
+import csv
+import json
 import math
 import numbers
 import time
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
 from typing import Any
 
 from aim.brute_force import brute_force, count_codes
 from aim.encoding import decode
 from aim.fcfs import fcfs
-from aim.fitness import OBJECTIVES, SWITCH_TIME
+from aim.fitness import OBJECTIVES, SWITCH_TIME, schedule
 from aim.ga import GAConfig, run_ga
 from aim.model import LANES, Vehicle, lane_queues
+from aim.sumo_env import SumoEnv
 
 __all__ = [
     "HYBRID_MAX_CODES",
@@ -31,6 +36,8 @@ __all__ = [
     "RunResult",
     "VehicleLogRow",
     "ready_vehicles",
+    "run_controller",
+    "save_run_logs",
     "solve_snapshot",
 ]
 
@@ -54,6 +61,9 @@ SWITCH_CLEARANCE: float = 0.0
 
 MAX_STEPS: int = 100_000
 """Default safety cap on simulation steps."""
+
+_TIME_TOL: float = 1e-12
+"""Tolerance (s) absorbing IEEE-754 rounding in release and switch-clearance time checks."""
 
 
 def _is_real(value: object) -> bool:
@@ -306,3 +316,319 @@ def solve_snapshot(
 
     order = decode(code, effective_ready)
     return code, solver, order, decision_time_s
+
+
+def _junction_state(
+    committed_order: list[Vehicle],
+    entries: dict[str, float | None],
+    planned_entry_times: dict[str, float],
+    last_crossed: tuple[str, float] | None,
+) -> tuple[str | None, float | None]:
+    """Return ``(last_lane, free_at)`` for the next replan from committed or crossed cars."""
+    if committed_order:
+        last_lane: str | None = None
+        free_at: float | None = None
+        for car in committed_order:
+            entry = entries.get(car.id)
+            if entry is None:
+                entry = planned_entry_times.get(car.id, car.arrival_time)
+            release = entry + car.crossing_time
+            if free_at is None or release >= free_at:
+                last_lane = car.lane
+                free_at = release
+        return last_lane, free_at
+    if last_crossed is not None:
+        return last_crossed
+    return None, None
+
+
+def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunResult:
+    """Drive an already-started ``SumoEnv`` until done or ``config.max_steps`` steps.
+
+    Applies event-driven replanning from the real junction state (via ``ready_vehicles``)
+    and enforces the chosen passing order with a zero-collision stage-1 lane interlock.
+    Does not start or close ``env``.
+
+    Args:
+        env: Running ``SumoEnv`` (or compatible test double).
+        config: Controller settings; ``None`` uses ``ControllerConfig()``.
+
+    Returns:
+        A ``RunResult`` with run metadata and raw KPI logs.
+
+    Raises:
+        SumoError: If ``env`` is not running or a SUMO/TraCI error occurs.
+    """
+    cfg = ControllerConfig() if config is None else config
+    run_id = cfg.run_id if cfg.run_id is not None else f"{cfg.method}-s{cfg.seed}"
+
+    committed_order: list[Vehicle] = []
+    active_lane: str | None = None
+    last_cleared_lane: str | None = None
+    last_clear_time: float | None = None
+    plan_order: list[Vehicle] = []
+    known_ids: set[str] = set()
+    planned_entry_times: dict[str, float] = {}
+    decision_log: list[DecisionRecord] = []
+    last_crossed: tuple[str, float] | None = None
+    steps_run = 0
+    duration_s = 0.0
+
+    while not env.is_done() and steps_run < cfg.max_steps:
+        # 1. Advance
+        step_info = env.step()
+        t = step_info.time
+        duration_s = t
+        steps_run += 1
+
+        # 2. Observe
+        waiting = env.waiting_vehicles()
+        waiting_by_id = {v.id: v for v in waiting}
+        in_junction = set(env.junction_vehicles())
+        records = env.vehicle_records()
+        entries = {r.id: r.entry_time for r in records}
+        lanes_by_id = (
+            {c.id: c.lane for c in committed_order}
+            | {v.id: v.lane for v in waiting}
+            | {r.id: r.lane for r in records}
+        )
+
+        # 3. Retire exited committed vehicles
+        still_committed: list[Vehicle] = []
+        for car in committed_order:
+            if car.id in waiting_by_id or car.id in in_junction:
+                still_committed.append(car)
+            else:
+                entry = entries.get(car.id)
+                if entry is not None:
+                    release = entry + car.crossing_time
+                    if last_crossed is None or release >= last_crossed[1]:
+                        last_crossed = (car.lane, release)
+        committed_order = still_committed
+        if active_lane is not None and not committed_order and not in_junction:
+            last_cleared_lane = active_lane
+            last_clear_time = t
+            active_lane = None
+
+        # 4. Register and hold newly detected vehicles
+        newly_detected_ids: set[str] = set()
+        for vehicle in waiting:
+            if vehicle.id not in known_ids:
+                known_ids.add(vehicle.id)
+                newly_detected_ids.add(vehicle.id)
+                held = env.hold_vehicle(vehicle.id)
+                if not held:
+                    committed_order.append(vehicle)
+                    active_lane = vehicle.lane
+
+        # 5. Filter uncommitted vehicles
+        committed_ids = {v.id for v in committed_order}
+        uncommitted = [v for v in waiting if v.id not in committed_ids]
+        uncommitted_ids = {v.id for v in uncommitted}
+        plan_order = [v for v in plan_order if v.id in uncommitted_ids]
+
+        # 6. Event-driven replan
+        if any(v.id in newly_detected_ids for v in uncommitted):
+            last_lane, free_at = _junction_state(
+                committed_order, entries, planned_entry_times, last_crossed
+            )
+            ready = ready_vehicles(
+                uncommitted,
+                now=t,
+                last_lane=last_lane,
+                free_at=free_at,
+                switch_time=cfg.switch_time,
+            )
+            code, solver, plan_order, decision_time_s = solve_snapshot(
+                uncommitted,
+                cfg,
+                decision_index=len(decision_log),
+                ready=ready,
+            )
+            decision_log.append(
+                DecisionRecord(
+                    run_id=run_id,
+                    time=t,
+                    n_cars=len(uncommitted),
+                    solver=solver,
+                    code=code,
+                    decision_time_s=decision_time_s,
+                )
+            )
+            for passage in schedule(plan_order, switch_time=cfg.switch_time):
+                planned_entry_times[passage.vehicle.id] = passage.entry_time
+
+        # 7. Enforce passing order (release eligible head cars)
+        while plan_order:
+            head = plan_order[0]
+            if committed_order or in_junction:
+                safe = active_lane == head.lane and all(
+                    lanes_by_id.get(vid) == head.lane for vid in in_junction
+                )
+            else:
+                safe = (
+                    last_cleared_lane is None
+                    or last_cleared_lane == head.lane
+                    or (
+                        last_clear_time is not None
+                        and t + _TIME_TOL >= last_clear_time + cfg.switch_clearance_s
+                    )
+                )
+            if not safe:
+                break
+            if t + _TIME_TOL < head.arrival_time - cfg.release_lead_time:
+                break
+            env.release_vehicle(head.id)
+            plan_order.pop(0)
+            committed_order.append(head)
+            active_lane = head.lane
+
+    final_records = sorted(env.vehicle_records(), key=lambda r: (r.arrival_time, r.id))
+    vehicle_log = [
+        VehicleLogRow(
+            run_id=run_id,
+            id=rec.id,
+            lane=rec.lane,
+            movement=rec.movement,
+            arrival_time=rec.arrival_time,
+            crossing_time=rec.crossing_time,
+            planned_entry_time=planned_entry_times.get(rec.id),
+            entry_time=rec.entry_time,
+            exit_time=rec.exit_time,
+        )
+        for rec in final_records
+    ]
+    crossing_time = vehicle_log[0].crossing_time if vehicle_log else None
+
+    ga_config_dict: dict[str, Any] | None
+    if cfg.method in ("ga", "hybrid"):
+        base_ga = cfg.ga_config if cfg.ga_config is not None else GAConfig()
+        eff_base_ga = replace(
+            base_ga,
+            objective=cfg.objective,
+            switch_time=cfg.switch_time,
+            seed=cfg.seed,
+        )
+        ga_config_dict = asdict(eff_base_ga)
+    else:
+        ga_config_dict = None
+
+    return RunResult(
+        run_id=run_id,
+        method=cfg.method,
+        seed=cfg.seed,
+        arrival_rate=cfg.arrival_rate,
+        n_vehicles=len(vehicle_log),
+        duration_s=duration_s,
+        steps_run=steps_run,
+        collisions=env.total_collisions,
+        teleports=env.total_teleports,
+        objective=cfg.objective,
+        switch_time=cfg.switch_time,
+        crossing_time=crossing_time,
+        ga_config=ga_config_dict,
+        vehicle_log=vehicle_log,
+        queue_log=list(env.queue_records()),
+        decision_log=decision_log,
+    )
+
+
+def _csv_opt(value: float | None) -> float | str:
+    """Format an optional float for CSV: empty string when ``None``."""
+    return "" if value is None else value
+
+
+def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dict[str, Path]:
+    """Write the four raw KPI log files of ``result`` into ``<out_dir>/<result.run_id>``.
+
+    Overwrites existing files so re-running the same ``run_id`` never appends duplicate
+    rows. Uses only the Python standard library.
+
+    Args:
+        result: Completed ``RunResult`` from ``run_controller``.
+        out_dir: Base output directory (default ``"sumo_output"``).
+
+    Returns:
+        Mapping ``{"vehicles": ..., "queues": ..., "decisions": ..., "run": ...}`` of
+        the written file paths.
+    """
+    run_dir = Path(out_dir) / result.run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    vehicles_path = run_dir / "vehicles.csv"
+    with vehicles_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(
+            [
+                "run_id",
+                "id",
+                "lane",
+                "movement",
+                "arrival_time",
+                "crossing_time",
+                "planned_entry_time",
+                "entry_time",
+                "exit_time",
+            ]
+        )
+        for row in result.vehicle_log:
+            writer.writerow(
+                [
+                    row.run_id,
+                    row.id,
+                    row.lane,
+                    row.movement,
+                    row.arrival_time,
+                    row.crossing_time,
+                    _csv_opt(row.planned_entry_time),
+                    _csv_opt(row.entry_time),
+                    _csv_opt(row.exit_time),
+                ]
+            )
+
+    queues_path = run_dir / "queues.csv"
+    with queues_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["run_id", "time", "lane", "queue_length"])
+        for sample_time, lane, queue_length in result.queue_log:
+            writer.writerow([result.run_id, sample_time, lane, queue_length])
+
+    decisions_path = run_dir / "decisions.csv"
+    with decisions_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["run_id", "time", "n_cars", "solver", "code", "decision_time_s"])
+        for decision in result.decision_log:
+            writer.writerow(
+                [
+                    decision.run_id,
+                    decision.time,
+                    decision.n_cars,
+                    decision.solver,
+                    decision.code,
+                    decision.decision_time_s,
+                ]
+            )
+
+    run_path = run_dir / "run.json"
+    run_payload = {
+        "run_id": result.run_id,
+        "method": result.method,
+        "seed": result.seed,
+        "arrival_rate": result.arrival_rate,
+        "n_vehicles": result.n_vehicles,
+        "duration_s": result.duration_s,
+        "collisions": result.collisions,
+        "teleports": result.teleports,
+        "objective": result.objective,
+        "switch_time": result.switch_time,
+        "crossing_time": result.crossing_time,
+        "ga_config": result.ga_config,
+    }
+    run_path.write_text(json.dumps(run_payload, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "vehicles": vehicles_path,
+        "queues": queues_path,
+        "decisions": decisions_path,
+        "run": run_path,
+    }
