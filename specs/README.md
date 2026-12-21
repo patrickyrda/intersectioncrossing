@@ -9,7 +9,7 @@ e.g. `specs/encoding.md#decode`.
 | [model.md](model.md) | The intersection (stage 2 two-way roads; stage 1 subset), lanes (`L`, `R`, `U`, `D`), movements (`straight`, `left`, `right`), `Vehicle` data, lane order | ready |
 | [encoding.md](encoding.md) | Lane-label encoding: `decode`, `encode`, FCFS | ready |
 | [fitness.md](fitness.md) | `crossing_time` vs `switch_time`, conflict-aware parallel `schedule` (stage 2; stage 1 compatible), `clearing_time` (`max`), `average_waiting_time`, `evaluate` | ready |
-| [ga.md](ga.md) | GA: representation, operator interface, basic crossover and mutation, skeleton (`GAConfig`, `run_ga`, `GAResult`) | ready |
+| [ga.md](ga.md) | GA (stage 2; stage 1 compatible): representation, `order_crossover`, 4 mutations (`swap`, `insertion`, `directed`, `mini_group`), `MutationWeights`, `make_mutation`, skeleton (`GAConfig`, `run_ga`, `GAResult`) | ready |
 | [brute_force.md](brute_force.md) | Exact solver: `count_codes`, `brute_force` (tests the GA, labels small instances) | ready |
 | [dataset.md](dataset.md) | Random instances (`generate_batch`), one row per solved instance, the table and its JSONL file (pandas) | ready |
 | [kpis.md](kpis.md) | KPI names, definitions and units (model and SUMO), the raw data SUMO must log | reference (no ticket) |
@@ -30,7 +30,7 @@ spec is written.
 | Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
 | SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights`, `run` (written) |
 | Test and analyse stage 1 in SUMO | Run FCFS, GA, hybrid and the traffic lights, check the program behaves and look at the data before scaling up (time-boxed): model vs SUMO, option 2, keep hybrid or not, snapshot recording, which stage next | none (analysis notebooks); decisions go into the specs they change |
-| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `model` (updated), `compatibility` (written), `fitness` (updated); updates of `ga`, `sumo_network` |
+| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `model` (updated), `compatibility` (written), `fitness` (updated), `ga` (updated); update of `sumo_network` |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
 | Seq2Seq | A model that learns the GA's passing order from labelled live SUMO snapshots, then runs as a controller method. Needs the SUMO controller. | `snapshot_dataset`, `seq2seq`, `seq2seq_eval` |
 | Experiments | The final runs, statistics and comparisons for the report | `experiments` |
