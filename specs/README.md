@@ -6,7 +6,7 @@ e.g. `specs/encoding.md#decode`.
 
 | File | Covers | Status |
 |---|---|---|
-| [model.md](model.md) | The stage-1 intersection, lanes, the `Vehicle` data, lane order | ready |
+| [model.md](model.md) | The intersection (stage 2 two-way roads; stage 1 subset), lanes (`L`, `R`, `U`, `D`), movements (`straight`, `left`, `right`), `Vehicle` data, lane order | ready |
 | [encoding.md](encoding.md) | Lane-label encoding: `decode`, `encode`, FCFS | ready |
 | [fitness.md](fitness.md) | `crossing_time` vs `switch_time`, `schedule`, clearing time, average waiting time, `evaluate` | ready |
 | [ga.md](ga.md) | GA: representation, operator interface, basic crossover and mutation, skeleton (`GAConfig`, `run_ga`, `GAResult`) | ready |
@@ -29,7 +29,7 @@ spec is written.
 | Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
 | SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights`, `run` (written) |
 | Test and analyse stage 1 in SUMO | Run FCFS, GA, hybrid and the traffic lights, check the program behaves and look at the data before scaling up (time-boxed): model vs SUMO, option 2, keep hybrid or not, snapshot recording, which stage next | none (analysis notebooks); decisions go into the specs they change |
-| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `compatibility`; updates of `model`, `fitness`, `ga`, `sumo_network` |
+| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `model` (updated); `compatibility`; updates of `fitness`, `ga`, `sumo_network` |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
 | Seq2Seq | A model that learns the GA's passing order from labelled live SUMO snapshots, then runs as a controller method. Needs the SUMO controller. | `snapshot_dataset`, `seq2seq`, `seq2seq_eval` |
 | Experiments | The final runs, statistics and comparisons for the report | `experiments` |
