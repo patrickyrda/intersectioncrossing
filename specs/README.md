@@ -19,6 +19,7 @@ e.g. `specs/encoding.md#decode`.
 | [calibration.md](calibration.md) | Measures `crossing_time` and `switch_time` in SUMO; the single file `results/calibration.json` the scripts read | ready |
 | [baseline_lights.md](baseline_lights.md) | Traffic-light reference: the same scenario with SUMO's fixed-time light, same logs (`method = "traffic_lights"`) | ready |
 | [run.md](run.md) | **The one way to launch a SUMO run** for any method (`run_one`, `scripts/run_sumo.py`): scenario, run, logs in `sumo_output/<run_id>/` | ready |
+| [compatibility.md](compatibility.md) | Stage-2 manoeuvre compatibility: which `(lane, movement)` pairs can share the intersection simultaneously (`COMPATIBLE_PAIRS`, `are_compatible`, `conflicts`, `vehicles_compatible`, `vehicles_conflict`) | ready |
 
 ## Roadmap
 The big steps, in order, and their specs. A ticket is created only once its
