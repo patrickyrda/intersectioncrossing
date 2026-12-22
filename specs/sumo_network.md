@@ -507,9 +507,12 @@ With SUMO installed (`@pytest.mark.sumo`):
    Stage-2 XML + `@pytest.mark.sumo` tests (including the `foes` vs
    `compatibility.py` check on the 54 different-lane pairs). Stage-1 behaviour
    and output stay exactly the same, and every existing Stage-1 test keeps
-   passing unchanged, except `test_public_constants_match_spec`, whose
-   `INCOMING_EDGES` / `OUTGOING_EDGES` asserts are updated to the 4-lane values
-   above.
+   passing unchanged, except two asserts that this spec changes:
+   - `test_public_constants_match_spec`: the `INCOMING_EDGES` /
+     `OUTGOING_EDGES` asserts take the 4-lane values above;
+   - `test_build_script_defaults_write_scenario`: the parsed defaults now have
+     `"out_dir": None` and `"two_way": False` (the rest of that test, including
+     the files written into `sumo/stage1`, stays the same).
    Files: `src/aim/sumo_network.py`, `scripts/build_sumo_network.py`,
    `tests/test_sumo_network.py`.
    Depends on: Stage-2 model (`specs/model.md`) and compatibility
