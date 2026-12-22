@@ -20,7 +20,7 @@ from aim.encoding import decode
 from aim.fcfs import fcfs
 from aim.fitness import OBJECTIVES, SWITCH_TIME, schedule
 from aim.ga import GAConfig, run_ga
-from aim.model import LANES, Vehicle, lane_queues
+from aim.model import STAGE1_LANES, Vehicle, lane_queues
 from aim.sumo_env import SumoEnv
 
 __all__ = [
@@ -223,8 +223,8 @@ def ready_vehicles(
             f"got last_lane={last_lane!r}, free_at={free_at!r}"
         )
     if last_lane is not None:
-        if not isinstance(last_lane, str) or last_lane not in LANES:
-            raise ValueError(f"last_lane must be None or one of {LANES}, got {last_lane!r}")
+        if not isinstance(last_lane, str) or last_lane not in STAGE1_LANES:
+            raise ValueError(f"last_lane must be None or one of {STAGE1_LANES}, got {last_lane!r}")
         if not _is_real(free_at) or not math.isfinite(free_at):
             raise ValueError(f"free_at must be finite, got {free_at!r}")
     _validate_non_negative("switch_time", switch_time)

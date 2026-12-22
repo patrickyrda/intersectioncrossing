@@ -44,7 +44,7 @@ from aim.encoding import decode
 from aim.fitness import SWITCH_TIME
 from aim.ga import GAConfig, GAResult, run_ga
 from aim.generator import generate_batch
-from aim.model import Vehicle, lane_queues
+from aim.model import STAGE1_LANES, Vehicle, lane_queues
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
 from aim.sumo_network import build_network, find_netconvert, write_routes, write_sumocfg
 
@@ -317,7 +317,7 @@ def test_ready_vehicles_invariants_on_random_inputs_and_empty() -> None:
         if rng.random() < 0.5:
             last_lane, free_at = None, None
         else:
-            last_lane = rng.choice(["L", "U"])
+            last_lane = rng.choice(STAGE1_LANES)
             free_at = round(rng.uniform(0.0, 25.0), 2)
 
         ready = ready_vehicles(vehicles, now, last_lane, free_at, switch_time)
@@ -355,6 +355,7 @@ def test_ready_vehicles_invariants_on_random_inputs_and_empty() -> None:
         ({"last_lane": None, "free_at": 10.0}, "last_lane"),
         ({"last_lane": None, "free_at": 10.0}, "free_at"),
         ({"last_lane": "R", "free_at": 10.0}, "last_lane"),
+        ({"last_lane": "D", "free_at": 10.0}, "last_lane"),
         ({"last_lane": "L", "free_at": math.nan}, "free_at"),
         ({"last_lane": "L", "free_at": math.inf}, "free_at"),
         ({"last_lane": "L", "free_at": -math.inf}, "free_at"),
@@ -378,6 +379,25 @@ def test_ready_vehicles_invalid_parameters_raise_naming_param(
     base.update(kwargs)
     with pytest.raises(ValueError, match=param):
         ready_vehicles([car("L1", 5.0)], **base)  # type: ignore[arg-type]
+
+
+def test_ready_vehicles_checks_last_lane_against_stage1_lanes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T25 AC1: no LANES in aim.controller; last_lane="U" is rejected if STAGE1_LANES is ("L",)."""
+    assert not hasattr(controller, "LANES")
+    monkeypatch.setattr(controller, "STAGE1_LANES", ("L",))
+    with pytest.raises(ValueError, match="last_lane"):
+        ready_vehicles([car("L1", 5.0)], now=10.0, last_lane="U", free_at=10.0, switch_time=1.0)
+
+
+@pytest.mark.parametrize("lane", STAGE1_LANES)
+def test_ready_vehicles_accepts_every_stage1_last_lane(lane: str) -> None:
+    """T25 AC2: each STAGE1_LANES label is a valid last_lane; its next car follows at free_at."""
+    ready = ready_vehicles(
+        [car(f"{lane}1", 5.0)], now=5.0, last_lane=lane, free_at=10.0, switch_time=1.0
+    )
+    assert [v.arrival_time for v in ready] == [10.0]
 
 
 # --- solve_snapshot ----------------------------------------------------------
@@ -709,9 +729,9 @@ class FakeSumoEnv:
                 for c in self._cars.values()
                 if c.detected and c.entry_time is None and c.held and c.vehicle.lane == lane
             )
-            for lane in ("L", "U")
+            for lane in STAGE1_LANES
         }
-        for lane in ("L", "U"):
+        for lane in STAGE1_LANES:
             self._queue_log.append((t, lane, queue_lengths[lane]))
 
         remaining = sum(1 for c in self._cars.values() if c.exit_time is None)
