@@ -4,8 +4,15 @@ import random
 
 import pytest
 
+from aim import generator, model
 from aim.generator import generate_batch
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
+
+
+def test_generator_reads_stage1_lanes_from_model() -> None:
+    """The generator uses the model's STAGE1_LANES and no longer has LANES."""
+    assert not hasattr(generator, "LANES")
+    assert generator.STAGE1_LANES is model.STAGE1_LANES
 
 
 def test_generate_batch_spec_example() -> None:
@@ -20,18 +27,21 @@ def test_generate_batch_spec_example() -> None:
     assert generate_batch(5, seed=1) == expected
 
 
-@pytest.mark.parametrize(("n_cars", "seed"), [(1, 0), (5, 2), (12, 7), (30, 42)])
+@pytest.mark.parametrize(
+    ("n_cars", "seed"),
+    [(1, 0), (5, 2), (12, 7), (30, 42), *((200, seed) for seed in range(10))],
+)
 def test_generate_batch_structural_properties(n_cars: int, seed: int) -> None:
-    """Batch has n_cars unique cars, valid lanes, and strictly increasing per-lane times."""
+    """Batch has n_cars unique cars, lanes in STAGE1_LANES, and increasing times per lane."""
     batch = generate_batch(n_cars, seed=seed)
     assert len(batch) == n_cars
     assert len({v.id for v in batch}) == n_cars
-    assert all(v.lane in LANES for v in batch)
+    assert all(v.lane in STAGE1_LANES for v in batch)
     assert all(v.movement == "straight" for v in batch)
     assert all(v.arrival_time >= 0 for v in batch)
     assert [v.arrival_time for v in batch] == sorted(v.arrival_time for v in batch)
 
-    for lane in LANES:
+    for lane in STAGE1_LANES:
         lane_cars = [v for v in batch if v.lane == lane]
         assert [v.id for v in lane_cars] == [f"{lane}{i}" for i in range(1, len(lane_cars) + 1)]
         for prev, cur in zip(lane_cars, lane_cars[1:], strict=False):
@@ -50,7 +60,7 @@ def test_generate_batch_average_gap_matches_arrival_rate() -> None:
     """Over 5000 cars, the mean per-lane inter-arrival gap is close to 1 / arrival_rate."""
     rate = 0.2
     batch = generate_batch(5000, seed=0, arrival_rate=rate)
-    for lane in LANES:
+    for lane in STAGE1_LANES:
         times = [v.arrival_time for v in batch if v.lane == lane]
         gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
         assert sum(gaps) / len(gaps) == pytest.approx(1.0 / rate, rel=0.1)
@@ -89,7 +99,7 @@ def test_generate_batch_high_rate_rounding_collisions() -> None:
     assert len(batch) == 100
     assert all(v.crossing_time == 1.5 for v in batch)
     assert [v.arrival_time for v in batch] == sorted(v.arrival_time for v in batch)
-    for lane in LANES:
+    for lane in STAGE1_LANES:
         times = [v.arrival_time for v in batch if v.lane == lane]
         assert all(a < b for a, b in zip(times, times[1:], strict=False))
 

@@ -3,7 +3,7 @@
 import math
 import random
 
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 
 
 def generate_batch(
@@ -15,7 +15,7 @@ def generate_batch(
     """Generate a random batch of vehicles with Poisson arrivals.
 
     Inter-arrival gaps follow an exponential distribution with combined rate
-    ``arrival_rate * len(LANES)``. Arrival times are rounded to 0.01 s and
+    ``arrival_rate * len(STAGE1_LANES)``. Arrival times are rounded to 0.01 s and
     bumped by 0.01 s if needed so times strictly increase within each lane.
 
     Args:
@@ -38,7 +38,7 @@ def generate_batch(
         raise ValueError(f"crossing_time must be finite and > 0, got {crossing_time!r}")
 
     rng = random.Random(seed)
-    combined_rate = arrival_rate * len(LANES)
+    combined_rate = arrival_rate * len(STAGE1_LANES)
     t = 0.0
     last_arrival: dict[str, float] = {}
     lane_counts: dict[str, int] = {}
@@ -46,7 +46,7 @@ def generate_batch(
 
     for _ in range(n_cars):
         t += rng.expovariate(combined_rate)
-        lane = rng.choice(LANES)
+        lane = rng.choice(STAGE1_LANES)
         arrival = round(t, 2)
         if lane in last_arrival and arrival <= last_arrival[lane]:
             arrival = round(last_arrival[lane] + 0.01, 2)

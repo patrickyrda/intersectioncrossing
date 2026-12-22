@@ -1,4 +1,4 @@
-"""Tests for aim.model: LANES, Vehicle and lane_queues (specs/model.md)."""
+"""Tests for aim.model: LANES, STAGE1_LANES, Vehicle and lane_queues (specs/model.md)."""
 
 import dataclasses
 import random
@@ -6,7 +6,7 @@ from collections import Counter
 
 import pytest
 
-from aim.model import LANES, Vehicle, lane_queues
+from aim.model import LANES, STAGE1_LANES, Vehicle, lane_queues
 
 
 def make_vehicle(
@@ -30,6 +30,9 @@ def make_vehicle(
 
 
 def test_lanes_are_stage_1_labels() -> None:
+    """STAGE1_LANES is ("L", "U"), a subset of LANES, and LANES is still ("L", "U")."""
+    assert STAGE1_LANES == ("L", "U")
+    assert set(STAGE1_LANES) <= set(LANES)
     assert LANES == ("L", "U")
 
 

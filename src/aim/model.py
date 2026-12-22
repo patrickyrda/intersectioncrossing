@@ -6,6 +6,9 @@ from dataclasses import dataclass
 LANES: tuple[str, ...] = ("L", "U")
 """Lane labels allowed at stage 1: ``L`` (west to east) and ``U`` (north to south)."""
 
+STAGE1_LANES: tuple[str, ...] = ("L", "U")
+"""Lane labels of stage 1, for the modules that only support stage 1."""
+
 MOVEMENTS: tuple[str, ...] = ("straight",)
 """Movements allowed at stage 1: every vehicle goes straight."""
 
