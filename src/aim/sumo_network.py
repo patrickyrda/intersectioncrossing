@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 
 logger = logging.getLogger(__name__)
 
@@ -239,7 +239,7 @@ def write_plain_xml(
         )
 
     connections_root = ET.Element("connections")
-    for lane in LANES:
+    for lane in STAGE1_LANES:
         ET.SubElement(
             connections_root,
             "connection",
@@ -394,7 +394,7 @@ def write_routes(
         },
     )
 
-    for lane in LANES:
+    for lane in STAGE1_LANES:
         ET.SubElement(
             routes_root,
             "route",

@@ -20,7 +20,7 @@ from pathlib import Path
 from types import ModuleType, TracebackType
 from typing import Any, Self
 
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 from aim.sumo_network import INCOMING_EDGES, JUNCTION_ID, OUTGOING_EDGES
 
 __all__ = [
@@ -152,7 +152,7 @@ class VehicleRecord:
 
     Attributes:
         id: SUMO vehicle ID.
-        lane: Lane label from ``LANES`` (``"L"`` or ``"U"``).
+        lane: Lane label from ``STAGE1_LANES`` (``"L"`` or ``"U"``).
         movement: ``"straight"`` at stage 1.
         arrival_time: Frozen free-flow junction arrival estimate (s).
         crossing_time: Crossing time given to the optimizer (s).
@@ -435,7 +435,7 @@ class SumoEnv:
         try:
             traci.start(command, label=label)
             conn = traci.getConnection(label)
-            for lane in LANES:
+            for lane in STAGE1_LANES:
                 lane_id = _lane_id(INCOMING_EDGES[lane])
                 lane_lengths[lane] = float(conn.lane.getLength(lane_id))
                 lane_max_speeds[lane] = float(conn.lane.getMaxSpeed(lane_id))
@@ -547,12 +547,12 @@ class SumoEnv:
             self._track_junction(conn, now)
             queue_lengths = {
                 lane: int(conn.lane.getLastStepHaltingNumber(_lane_id(INCOMING_EDGES[lane])))
-                for lane in LANES
+                for lane in STAGE1_LANES
             }
             collisions = len(conn.simulation.getCollisions())
             teleports = int(conn.simulation.getStartingTeleportNumber())
             min_expected = int(conn.simulation.getMinExpectedNumber())
-        self._queue_log.extend((now, lane, queue_lengths[lane]) for lane in LANES)
+        self._queue_log.extend((now, lane, queue_lengths[lane]) for lane in STAGE1_LANES)
         self._total_collisions += collisions
         self._total_teleports += teleports
         return StepInfo(
@@ -565,7 +565,7 @@ class SumoEnv:
 
     def _detect_new_vehicles(self, conn: Any, now: float) -> None:
         """Record the cars seen for the first time on an incoming lane, front to back."""
-        for lane in LANES:
+        for lane in STAGE1_LANES:
             lane_id = _lane_id(INCOMING_EDGES[lane])
             for veh_id in reversed(conn.lane.getLastStepVehicleIDs(lane_id)):
                 if veh_id in self._vehicles:
@@ -638,7 +638,7 @@ class SumoEnv:
         zone = self._config.control_zone_length
         vehicles: list[Vehicle] = []
         with self._traci_errors("reading the waiting vehicles"):
-            for lane in LANES:
+            for lane in STAGE1_LANES:
                 lane_id = _lane_id(INCOMING_EDGES[lane])
                 for veh_id in conn.lane.getLastStepVehicleIDs(lane_id):
                     tracked = self._vehicles.get(veh_id)

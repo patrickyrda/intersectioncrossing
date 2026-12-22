@@ -15,8 +15,9 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 import aim.sumo_network as sumo_network
+from aim import model
 from aim.generator import generate_batch
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 from aim.sumo_network import (
     COLLISION_ACTIONS,
     INCOMING_EDGES,
@@ -67,6 +68,12 @@ def _cfg_value(root: ET.Element, xpath: str) -> str:
 
 
 # --- Public constants and config defaults ------------------------------------
+
+
+def test_sumo_network_reads_stage1_lanes_from_model() -> None:
+    """T24 AC1: sumo_network uses the model's STAGE1_LANES and no longer has LANES."""
+    assert not hasattr(sumo_network, "LANES")
+    assert sumo_network.STAGE1_LANES is model.STAGE1_LANES
 
 
 def test_public_constants_match_spec() -> None:
@@ -359,7 +366,7 @@ def test_write_routes_worked_example(tmp_path: Path) -> None:
     routes = [dict(el.attrib) for el in root.findall("route")]
     assert routes == [
         {"id": ROUTE_IDS[lane], "edges": f"{INCOMING_EDGES[lane]} {OUTGOING_EDGES[lane]}"}
-        for lane in LANES
+        for lane in STAGE1_LANES
     ]
 
     emitted = [dict(el.attrib) for el in root.findall("vehicle")]
@@ -466,6 +473,21 @@ def test_write_routes_unknown_lane_raises(tmp_path: Path) -> None:
     bad_vehicle = SimpleNamespace(id="R1", lane="R", arrival_time=0.0)
     with pytest.raises(ValueError, match="lane"):
         write_routes([bad_vehicle], tmp_path / "bad.rou.xml")  # type: ignore[list-item]
+
+
+def test_network_writers_emit_only_the_lanes_of_stage1_lanes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """T24 AC3: with STAGE1_LANES = ("U",), only the U connection and route_U are written."""
+    monkeypatch.setattr(sumo_network, "STAGE1_LANES", ("U",))
+
+    _, _, con_path = write_plain_xml(tmp_path)
+    rou_path = write_routes([make_vehicle("U1", "U")], tmp_path / "crossing.rou.xml")
+
+    connections = [(el.attrib["from"], el.attrib["to"]) for el in ET.parse(con_path).getroot()]
+    assert connections == [("U_in", "U_out")]
+    routes = ET.parse(rou_path).getroot().findall("route")
+    assert [el.attrib["id"] for el in routes] == ["route_U"]
 
 
 # --- write_sumocfg -----------------------------------------------------------
