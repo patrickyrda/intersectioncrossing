@@ -1,4 +1,4 @@
-"""Tests for aim.model: LANES, STAGE1_LANES, Vehicle and lane_queues (specs/model.md)."""
+"""Tests for aim.model: lane and movement labels, Vehicle and lane_queues (specs/model.md)."""
 
 import dataclasses
 import random
@@ -6,7 +6,7 @@ from collections import Counter
 
 import pytest
 
-from aim.model import LANES, STAGE1_LANES, Vehicle, lane_queues
+from aim.model import LANES, MOVEMENTS, STAGE1_LANES, Vehicle, lane_queues
 
 
 def make_vehicle(
@@ -26,14 +26,17 @@ def make_vehicle(
     )
 
 
-# --- LANES -------------------------------------------------------------------
+# --- LANES and MOVEMENTS -----------------------------------------------------
 
 
-def test_lanes_are_stage_1_labels() -> None:
-    """STAGE1_LANES is ("L", "U"), a subset of LANES, and LANES is still ("L", "U")."""
+def test_lanes_and_movements_are_stage_2_labels() -> None:
+    """T27 AC1: Stage-2 LANES and MOVEMENTS; STAGE1_LANES is a subset; labels are unique."""
     assert STAGE1_LANES == ("L", "U")
     assert set(STAGE1_LANES) <= set(LANES)
-    assert LANES == ("L", "U")
+    assert LANES == ("L", "R", "U", "D")
+    assert MOVEMENTS == ("straight", "left", "right")
+    assert len(set(LANES)) == len(LANES)
+    assert all(len(lane) == 1 and lane.isascii() and lane.isupper() for lane in LANES)
 
 
 # --- Vehicle -----------------------------------------------------------------
@@ -55,6 +58,14 @@ def test_vehicle_in_lane_u_is_accepted() -> None:
     assert v.crossing_time == 1.5
 
 
+@pytest.mark.parametrize("movement", MOVEMENTS)
+@pytest.mark.parametrize("lane", LANES)
+def test_vehicle_every_lane_and_movement_pair_is_accepted(lane: str, movement: str) -> None:
+    """T27 AC2: every (lane, movement) pair in LANES x MOVEMENTS makes a valid Vehicle."""
+    v = make_vehicle(id=f"{lane}1", lane=lane, movement=movement)
+    assert (v.lane, v.movement) == (lane, movement)
+
+
 def test_vehicle_is_frozen() -> None:
     v = Vehicle(id="L1", lane="L", movement="straight", arrival_time=0.0, crossing_time=2.0)
     with pytest.raises(dataclasses.FrozenInstanceError):
@@ -67,14 +78,16 @@ def test_empty_id_raises_naming_id() -> None:
         make_vehicle(id="")
 
 
-@pytest.mark.parametrize("lane", ["R", "D", "", "l", "LU"])
+@pytest.mark.parametrize("lane", ["", "l", "LU", "X"])
 def test_unknown_lane_raises_naming_lane(lane: str) -> None:
+    """T27 AC2: a label invalid at both stages raises ValueError naming lane."""
     with pytest.raises(ValueError, match="lane"):
         make_vehicle(lane=lane)
 
 
-@pytest.mark.parametrize("movement", ["left", "right", "", "Straight"])
-def test_non_straight_movement_raises_naming_movement(movement: str) -> None:
+@pytest.mark.parametrize("movement", ["", "Straight", "uturn"])
+def test_unknown_movement_raises_naming_movement(movement: str) -> None:
+    """T27 AC2: a movement invalid at both stages raises ValueError naming movement."""
     with pytest.raises(ValueError, match="movement"):
         make_vehicle(movement=movement)
 
@@ -118,6 +131,18 @@ def test_lane_queues_spec_example() -> None:
     l2 = make_vehicle(id="L2", lane="L", arrival_time=3.0)
     l1 = make_vehicle(id="L1", lane="L", arrival_time=0.5)
     assert lane_queues([u1, l2, l1]) == {"L": [l1, l2], "U": [u1]}
+
+
+def test_lane_queues_stage_2_worked_example() -> None:
+    """T27 AC3: the spec's worked example, with keys in LANES order."""
+    u1 = make_vehicle(id="U1", lane="U", movement="right", arrival_time=1.0)
+    l2 = make_vehicle(id="L2", lane="L", movement="left", arrival_time=3.0)
+    l1 = make_vehicle(id="L1", lane="L", movement="straight", arrival_time=0.5)
+    r1 = make_vehicle(id="R1", lane="R", movement="straight", arrival_time=0.5)
+    d1 = make_vehicle(id="D1", lane="D", movement="left", arrival_time=2.0)
+    queues = lane_queues([u1, l2, l1, r1, d1])
+    assert queues == {"L": [l1, l2], "R": [r1], "U": [u1], "D": [d1]}
+    assert list(queues) == ["L", "R", "U", "D"]
 
 
 def test_lane_queues_single_lane_has_no_empty_key() -> None:
@@ -172,7 +197,7 @@ def test_lane_queues_returns_fresh_lists() -> None:
 
 
 def random_vehicles(n: int, rng: random.Random) -> list[Vehicle]:
-    """Draw ``n`` vehicles in lanes L and U with unique ids, using ``rng``."""
+    """Draw ``n`` vehicles in all ``LANES`` with unique ids, using ``rng``."""
     counters = dict.fromkeys(LANES, 0)
     vehicles = []
     for _ in range(n):
