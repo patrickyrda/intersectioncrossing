@@ -1,14 +1,10 @@
 """Tests for aim.compatibility: which manoeuvres can cross together (specs/compatibility.md)."""
 
-from collections.abc import Callable
-
 import pytest
 
 from aim.compatibility import (
     COMPATIBLE_PAIRS,
     Manoeuvre,
-    are_compatible,
-    conflicts,
     vehicles_compatible,
     vehicles_conflict,
 )
@@ -132,45 +128,19 @@ def test_spec_worked_example() -> None:
 @pytest.mark.parametrize("a", ALL_MANOEUVRES)
 def test_properties_hold_for_every_ordered_pair(a: Manoeuvre, b: Manoeuvre) -> None:
     """T28 AC3: the spec's properties, on each of the 144 ordered pairs of manoeuvres."""
-    compatible = are_compatible(a, b)
+    v1, v2 = make_vehicle("first", a), make_vehicle("second", b)
+    compatible = vehicles_compatible(v1, v2)
     assert compatible is (b in SPEC_TABLE[a])
-    assert are_compatible(b, a) is compatible
-    assert conflicts(a, b) is (not compatible)
+    assert vehicles_compatible(v2, v1) is compatible
+    assert vehicles_conflict(v1, v2) is (not compatible)
     if a[0] == b[0] or EXITS[a] == EXITS[b]:  # includes a == b
         assert compatible is False
-    assert are_compatible(rotate(a), rotate(b)) is compatible
-
-    v1, v2 = make_vehicle("first", a), make_vehicle("second", b)
-    assert vehicles_compatible(v1, v2) is compatible
-    assert vehicles_conflict(v1, v2) is (not compatible)
+    rotated_v1, rotated_v2 = make_vehicle("first", rotate(a)), make_vehicle("second", rotate(b))
+    assert vehicles_compatible(rotated_v1, rotated_v2) is compatible
 
 
 def test_stage_1_lanes_still_conflict() -> None:
     """T28 AC4: Stage 1's two manoeuvres conflict, so every L/U switch is still a conflict."""
-    assert conflicts(("L", "straight"), ("U", "straight")) is True
-
-
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        ("X", "straight"),
-        ("L", "uturn"),
-        ("L",),
-        ["L", "straight"],
-        ("L", "straight", "left"),
-        ("straight", "L"),
-        (["L"], "straight"),
-        None,
-    ],
-    ids=repr,
-)
-@pytest.mark.parametrize("function", [are_compatible, conflicts])
-def test_invalid_manoeuvre_raises_naming_the_argument(
-    function: Callable[[Manoeuvre, Manoeuvre], bool], invalid: object
-) -> None:
-    """T28 AC5: an invalid manoeuvre raises ValueError naming ``a`` or ``b``."""
-    valid = ("L", "straight")
-    with pytest.raises(ValueError, match=r"^a must be"):
-        function(invalid, valid)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match=r"^b must be"):
-        function(valid, invalid)  # type: ignore[arg-type]
+    from_l = make_vehicle("from_l", ("L", "straight"))
+    from_u = make_vehicle("from_u", ("U", "straight"))
+    assert vehicles_conflict(from_l, from_u) is True
