@@ -105,7 +105,7 @@ def test_vehicle_id_unrelated_to_lane_is_accepted() -> None:
 # --- Vehicle validation edge cases ------------------------------------------------
 
 
-@pytest.mark.parametrize("lane", ["D", " L", "L ", "u"])
+@pytest.mark.parametrize("lane", ["X", " L", "L ", "u"])
 def test_vehicle_unknown_lane_raises_naming_lane(lane: str) -> None:
     with pytest.raises(ValueError, match="lane"):
         vehicle(lane=lane)
@@ -157,8 +157,8 @@ def test_vehicle_nan_crossing_time_message_names_crossing_time_not_arrival() -> 
     ("field", "bad"),
     [
         ("id", ""),
-        ("lane", "R"),
-        ("movement", "left"),
+        ("lane", "X"),
+        ("movement", "uturn"),
         ("arrival_time", -1.0),
         ("arrival_time", float("nan")),
         ("crossing_time", 0.0),

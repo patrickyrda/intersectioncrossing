@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 import aim.sumo_env as sumo_env
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 from aim.sumo_env import (
     ARRIVAL_STEP,
     HOLD_DURATION,
@@ -247,8 +247,8 @@ class MockConnection:
         """Start before the first frame."""
         self.frames = frames
         self.index = -1
-        self.lane_lengths = lane_lengths or dict.fromkeys(LANES, 195.0)
-        self.lane_speeds = lane_speeds or dict.fromkeys(LANES, 10.0)
+        self.lane_lengths = lane_lengths or dict.fromkeys(STAGE1_LANES, 195.0)
+        self.lane_speeds = lane_speeds or dict.fromkeys(STAGE1_LANES, 10.0)
         self.car_speeds = car_speeds or {}
         self.car_lengths = car_lengths or {}
         self.calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
@@ -364,18 +364,18 @@ def random_connection(rng: random.Random) -> MockConnection:
     edge, reach the outgoing edge sometimes exactly one car length in, and some leave the
     network early: from the incoming lane, from inside ``J``, or before clearing ``J``.
     """
-    lane_lengths = {lane: rng.choice((80.0, 150.5, 195.0, 260.0)) for lane in LANES}
-    lane_speeds = {lane: rng.choice((8.0, 10.0, 13.89, 16.5)) for lane in LANES}
+    lane_lengths = {lane: rng.choice((80.0, 150.5, 195.0, 260.0)) for lane in STAGE1_LANES}
+    lane_speeds = {lane: rng.choice((8.0, 10.0, 13.89, 16.5)) for lane in STAGE1_LANES}
     car_speeds: dict[str, float] = {}
     car_lengths: dict[str, float] = {}
-    approach: dict[str, list[str]] = {lane: [] for lane in LANES}  # front first
+    approach: dict[str, list[str]] = {lane: [] for lane in STAGE1_LANES}  # front first
     positions: dict[str, float] = {}  # cars on their incoming lane
     beyond: dict[str, tuple[str, float]] = {}  # cars inside J or on their outgoing edge
     frames: list[SimFrame] = []
     time = 0.0
     for _ in range(30):
         time = round(time + rng.choice((0.1, 0.5, 1.0, 3.0)), 6)
-        for lane in LANES:
+        for lane in STAGE1_LANES:
             length, outgoing = lane_lengths[lane], OUTGOING_EDGES[lane]
             for veh in [veh for veh in beyond if veh[0] == lane]:
                 road, pos = beyond[veh]
@@ -419,7 +419,7 @@ def random_connection(rng: random.Random) -> MockConnection:
             SimFrame(
                 time,
                 cars,
-                halting={lane: rng.randint(0, 3) for lane in LANES},
+                halting={lane: rng.randint(0, 3) for lane in STAGE1_LANES},
                 collisions=rng.choice((0, 0, 0, 1, 2)),
                 teleports=rng.choice((0, 0, 0, 1)),
                 min_expected=rng.randint(0, 4),
@@ -452,7 +452,7 @@ class SpecOracle:
     def update(self, frame: SimFrame) -> None:
         """Apply detection (step 4), then junction entry and exit (step 5), for ``frame``."""
         conn = self.conn
-        for lane in LANES:
+        for lane in STAGE1_LANES:
             cars = frame.cars.items()
             on_lane = [(pos, veh) for veh, (road, pos) in cars if road == INCOMING_EDGES[lane]]
             for pos, veh in sorted(on_lane, reverse=True):  # front to back
@@ -535,11 +535,12 @@ def test_random_runs_match_the_spec_step_by_step(
     with env:
         lane_lengths = env.lane_lengths
         assert lane_lengths == conn.lane_lengths
-        lane_lengths.update(dict.fromkeys(LANES, 1.0))  # a copy: the env keeps its own lengths
+        # a copy: the env keeps its own lengths
+        lane_lengths.update(dict.fromkeys(STAGE1_LANES, 1.0))
         for frame in conn.frames:
             info = env.step()
             oracle.update(frame)
-            queues = {lane: frame.halting[lane] for lane in LANES}
+            queues = {lane: frame.halting[lane] for lane in STAGE1_LANES}
             counts = (frame.collisions, frame.teleports, frame.min_expected)
             assert info == StepInfo(frame.time, queues, *counts)
             waiting = env.waiting_vehicles()
@@ -551,7 +552,7 @@ def test_random_runs_match_the_spec_step_by_step(
                 assert vehicle.arrival_time == pytest.approx(car.arrival_time, abs=1e-9)
             assert env.junction_vehicles() == oracle.junction(), (seed, frame.time)
             arrivals = {record.id: record.arrival_time for record in env.vehicle_records()}
-            for lane in LANES:
+            for lane in STAGE1_LANES:
                 cars = frame.cars.items()
                 on_lane = [(pos, v) for v, (road, pos) in cars if road == INCOMING_EDGES[lane]]
                 front_to_back = [arrivals[v] for _, v in sorted(on_lane, reverse=True)]
@@ -578,7 +579,7 @@ def test_random_runs_match_the_spec_step_by_step(
         actual = (record.lane, record.movement, record.crossing_time)
         assert (*actual, record.entry_time, record.exit_time) == expected, (seed, record)
         assert record.arrival_time == pytest.approx(car.arrival_time, abs=1e-9)
-    samples = [(f.time, lane, f.halting[lane]) for f in conn.frames for lane in LANES]
+    samples = [(f.time, lane, f.halting[lane]) for f in conn.frames for lane in STAGE1_LANES]
     assert env.queue_records() == samples
     totals = (sum(f.collisions for f in conn.frames), sum(f.teleports for f in conn.frames))
     assert (env.total_collisions, env.total_teleports) == totals
@@ -781,7 +782,7 @@ def test_start_finds_traci_in_sumo_home_tools_or_raises_an_install_hint(
     env.start()
     try:
         assert env.is_running
-        assert env.lane_lengths == dict.fromkeys(LANES, 120.0)
+        assert env.lane_lengths == dict.fromkeys(STAGE1_LANES, 120.0)
         assert sys.modules["traci"].started  # SUMO launched by the traci of $SUMO_HOME/tools
     finally:
         env.close()
