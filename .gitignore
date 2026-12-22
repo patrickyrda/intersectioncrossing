@@ -240,3 +240,7 @@ data/
 
 # Generated SUMO network, route and config files (specs/sumo_network.md)
 sumo/
+
+
+# Only for the feature/two-way-roads-migration branch
+PR_resume/
