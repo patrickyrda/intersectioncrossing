@@ -2,11 +2,12 @@
 
 Tries every valid passing order and returns the best one. It is the ground
 truth for small instances: it tests the GA, tells how good the GA's answers are
-in the dataset, and can solve small batches exactly. Stage 1 only.
+in the dataset, and can solve small batches exactly. Covers Stage 2 (two-way roads)
+and Stage 1 (one-way roads) with the same code.
 
 Code: `src/aim/brute_force.py`. It depends only on the model
 ([model.md](model.md)) and the fitness ([fitness.md](fitness.md)), not on FCFS or
-the GA.
+the GA. Compatible cars are handled by `schedule`, inside `evaluate`.
 
 ## How many codes there are
 A valid code is one arrangement of the lane labels (see
@@ -25,8 +26,9 @@ or a single lane), using the lane sizes from
 | 16 | 12,870 | 63,063,000 |
 | 20 | 184,756 | far too many |
 
-At stage 1 brute force is cheap up to about 20 cars (20 cars: about 3 s); at
-stage 2 it stops being practical around 10 to 12 cars.
+At stage 1 brute force is practical up to about 20 cars (20 cars: about 9 s); at
+stage 2 it stops being practical around 10 to 12 cars (10 cars: about 1 s; 12 cars:
+about 18 s). Measured on one of the team's laptops, for one batch each.
 
 ## Brute force
 `BruteForceResult` is a frozen dataclass:
@@ -68,11 +70,10 @@ Examples, with `switch_time = 1.0` and every `crossing_time = 2.0`:
 - Swapping the order of the input list does not change the result.
 
 ## Suggested ticket
-`count_codes`, `BruteForceResult`, `brute_force`. Files: `src/aim/brute_force.py`,
-`tests/test_brute_force.py`. Spec: `specs/brute_force.md`. Depends on the fitness
-ticket that provides `evaluate`.
+None: `src/aim/brute_force.py` already exists and does not change for Stage 2.
 
 ## Not in this spec
-- Using brute force as the live solver for small batches in SUMO (`sumo.md`).
+- Using brute force as the live solver for small snapshots in SUMO: the `"hybrid"`
+  method of [controller.md](controller.md#snapshot-solver).
 - Smarter exact methods (dynamic programming, branch and bound): only if stage 2
   needs exact answers for bigger batches.

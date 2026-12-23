@@ -1,18 +1,19 @@
 # Run: one SUMO run for any method
 
-One stage-1 SUMO run for a given method, seed and demand, with its raw logs
+One SUMO run for a given method, seed and demand, with its raw logs
 saved. It is the single way to launch our methods and the traffic-light
-baseline, from the command line now and from `experiments.md` later. Stage 1
-only. Builds on [sumo_network.md](sumo_network.md),
+baseline, from the command line now and from `experiments.md` later. Covers
+Stage 2 (two-way roads, `two_way=True`) and Stage 1 (one-way roads,
+`two_way=False`, the default). Builds on [sumo_network.md](sumo_network.md),
 [dataset.md](dataset.md) (`generate_batch`), [sumo_env.md](sumo_env.md),
 [controller.md](controller.md), [baseline_lights.md](baseline_lights.md) and
-[calibration.md](calibration.md). No other spec changes.
+[calibration.md](calibration.md).
 
 Code: `src/aim/runner.py` (`run_one`) and `scripts/run_sumo.py` (the command
-line, the only part that reads `results/calibration.json`).
+line, the only part that reads the calibration files).
 
 ## What changes with the method
-The same `(n_cars, seed, arrival_rate)` always gives the same cars
+The same `(n_cars, seed, arrival_rate, two_way)` always gives the same cars
 (`generate_batch`), so runs of different methods are paired. Only the setup
 differs:
 
@@ -22,23 +23,45 @@ differs:
 | `disable_right_of_way` | `True` | `False` |
 | Runs | `run_controller(env, ControllerConfig(method=..., switch_time=...))` | `run_baseline(env)` |
 
-`run_id = f"{method}-r{arrival_rate}-s{seed}"` (e.g. `"ga-r0.2-s3"`): it
-contains the demand, so runs never overwrite each other.
+All four methods run on both networks, one-way and two-way.
+
+## `run_id`
+`run_id = f"{method}-r{arrival_rate}-n{n_cars}-ct{crossing_time:g}-st{switch_time:g}-s{seed}"`,
+with `"two_way-"` in front when `two_way` is `True`:
+
+| Run | `run_id` |
+|---|---|
+| GA, one-way, rate 0.2, 60 cars, `crossing_time` 1.75, `switch_time` 0.65, seed 3 | `ga-r0.2-n60-ct1.75-st0.65-s3` |
+| the same on two-way roads | `two_way-ga-r0.2-n60-ct1.75-st0.65-s3` |
+| the first one with the placeholder values (2.0 and 1.0) | `ga-r0.2-n60-ct2-st1-s3` |
+
+- Two runs that differ in any input of `run_one` except `gui` (which only opens the
+  window) never overwrite each other. In particular, a new calibration keeps the runs
+  made with the old values.
+- `:g` writes the times without rounding noise (`0.6499999999999999` gives `0.65`).
+- The rule is the same for `"traffic_lights"`, although a light does not use the two
+  times.
 
 ## `run_one`
 In `src/aim/runner.py`:
 
-`run_one(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False) -> RunResult`
+`run_one(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, two_way: bool = False) -> RunResult`
 1. `run_id` as above; the scenario goes to `sumo/runs/<run_id>/`.
-2. Builds it: `build_network(dir, NetworkConfig(junction_type=...))`,
-   `write_routes(generate_batch(n_cars, seed, arrival_rate), dir / "crossing.rou.xml")`,
+2. Builds it: `build_network(dir, NetworkConfig(junction_type=..., two_way=two_way))`,
+   `write_routes(generate_batch(n_cars, seed, arrival_rate, two_way=two_way), dir / "crossing.rou.xml", two_way=two_way)`,
    `write_sumocfg(net, rou, dir / "crossing.sumocfg")`.
-3. Inside `with SumoEnv(SumoEnvConfig(sumocfg=..., gui=gui, crossing_time=crossing_time, disable_right_of_way=..., seed=seed)) as env:`
+3. Inside `with SumoEnv(SumoEnvConfig(sumocfg=..., gui=gui, crossing_time=crossing_time, disable_right_of_way=..., seed=seed, two_way=two_way)) as env:`
    runs `run_controller(env, ControllerConfig(method=method, switch_time=switch_time, seed=seed, arrival_rate=arrival_rate, run_id=run_id))`
    for our methods, or `run_baseline(env, seed=seed, arrival_rate=arrival_rate, run_id=run_id)`
    ([baseline_lights.md](baseline_lights.md), `src/aim/trafficlight_baseline.py`).
 4. `save_run_logs(result, "sumo_output")` (logs in `sumo_output/<run_id>/`)
    and returns `result`.
+
+`two_way` is set here only, so the network, the cars and the environment always
+agree. `run_controller` and `run_baseline` do not take it: they only see `env`.
+
+On two-way roads the three movements are equally likely (the default weights of
+[generate_batch](dataset.md)).
 
 A method other than `"fcfs"`, `"ga"`, `"hybrid"` or `"traffic_lights"` raises
 `ValueError` naming `method`. Collisions and teleports are not raised: they are
@@ -48,45 +71,71 @@ in the result and the logs.
 `scripts/run_sumo.py`, with `main(argv: list[str] | None = None) -> int`:
 - `--method` (required, one of the four methods), `--seed` (default `0`),
   `--arrival-rate` (default `0.2`, cars/s per lane), `--n-cars` (default `60`);
+- `--two-way`: two-way roads (passed to `run_one(two_way=True)`);
 - `--placeholder-values`: use `DEFAULT_CROSSING_TIME` and `SWITCH_TIME`;
-  otherwise the values come from `load_calibration()` (a missing file stops
-  with its message);
+  otherwise the values come from `load_calibration(path)` (a missing file stops
+  with its message), with one file per network, because the two times differ:
+
+  | | `path` |
+  |---|---|
+  | without `--two-way` | `CALIBRATION_PATH` (`results/calibration.json`) |
+  | with `--two-way` | `CALIBRATION_TWO_WAY_PATH` (`results/calibration_two_way.json`) |
+
+  Both constants are in `src/aim/calibration.py`;
 - `--gui`: open `sumo-gui` to watch the run (passed to `run_one(gui=True)`).
 
 It calls `run_one`, then prints a short summary and returns `0`:
 ```
-run_id:        ga-r0.2-s3
-method:        ga   seed: 3   arrival_rate: 0.2   cars: 60
+run_id:        ga-r0.2-n60-ct1.75-st0.65-s3
+method:        ga   seed: 3   arrival_rate: 0.2   cars: 60   two_way: no
 values:        crossing_time 1.75, switch_time 0.65 (results/calibration.json)
 duration:      212.4 s simulated, 2124 steps
 collisions:    0   teleports: 0
-scenario:      sumo/runs/ga-r0.2-s3/
-logs:          sumo_output/ga-r0.2-s3/ (vehicles.csv, queues.csv, decisions.csv, run.json)
+scenario:      sumo/runs/ga-r0.2-n60-ct1.75-st0.65-s3/
+logs:          sumo_output/ga-r0.2-n60-ct1.75-st0.65-s3/ (vehicles.csv, queues.csv, decisions.csv, run.json)
 ```
-The `values` line says `(placeholders)` with `--placeholder-values`. The
-numbers above are only an illustration of the layout.
+The `values` line gives the calibration file that was read, or `(placeholders)`
+with `--placeholder-values`. The numbers above are only an illustration of the layout.
 
 Example: `python scripts/run_sumo.py --method ga --seed 3 --arrival-rate 0.2`
-writes `sumo_output/ga-r0.2-s3/`; the same with `--method traffic_lights`
-runs the same 60 cars under the light and writes
-`sumo_output/traffic_lights-r0.2-s3/`.
+writes `sumo_output/ga-r0.2-n60-ct1.75-st0.65-s3/` (with these calibrated values); the
+same with `--method traffic_lights` runs the same 60 cars under the light and writes
+`sumo_output/traffic_lights-r0.2-n60-ct1.75-st0.65-s3/`. Adding `--two-way` runs on
+two-way roads, with other cars and the values of the other file.
 
 ## Tests (`@pytest.mark.sumo`)
-- For each of the four methods, `run_one` with 20 cars (placeholder values)
-  ends with `collisions == 0` and `teleports == 0`, writes the four log files,
+- For each of the four methods, with `two_way=False` and `two_way=True`, `run_one`
+  with 20 cars (placeholder values) ends with `collisions == 0` and `teleports == 0`, writes the four log files,
   and `run.json` has the right `method`.
-- The four runs of the same `(n_cars, seed, arrival_rate)` log the same car
-  ids.
+- The four runs of the same `(n_cars, seed, arrival_rate, two_way)` log the same car
+  ids, lanes and movements.
 - An unknown method raises `ValueError` naming `method` (no SUMO needed).
+- `run_id` matches the table above, and changing only `two_way`, `n_cars`,
+  `crossing_time` or `switch_time` changes it (no SUMO needed).
+- With `run_one` and `load_calibration` replaced by fakes, `--two-way` passes
+  `two_way=True` and reads `CALIBRATION_TWO_WAY_PATH`; without it, `two_way=False` and
+  `CALIBRATION_PATH` (no SUMO needed).
 
 ## Suggested ticket
-1. `run_one`, the command line and their tests.
-   Files: `src/aim/runner.py`, `scripts/run_sumo.py`, `tests/test_runner.py`.
-   Depends on: T07 (#9), T13 (#29), T14 (#30), T16 (#32), T17 (#33), T18 (#34),
-   the baseline ticket and calibration ticket 1 (`load_calibration`).
+`run_one` and the command line already exist for one-way roads. For Stage 2:
+1. `two_way` in `run_one`, `--two-way`, the new `run_id` and the constant
+   `CALIBRATION_TWO_WAY_PATH`.
+   Files: `src/aim/runner.py`, `src/aim/calibration.py` (the constant only),
+   `scripts/run_sumo.py`, `tests/test_runner.py`.
+   Depends on: the two-way network ([sumo_network.md](sumo_network.md)), generator
+   ([dataset.md](dataset.md)), `SumoEnv` ([sumo_env.md](sumo_env.md)) and controller
+   ([controller.md](controller.md)). It does not need a calibration file: the tests use
+   the placeholder values.
+   The new `run_id` also changes the one-way folder names, which
+   `tests/adversarial/test_runner_adv.py` hardcodes (e.g. `"fcfs-r0.2-s5"`): the
+   team adapts it by hand when the ticket starts, not the implementer.
 
 ## Not in this spec
 - Many runs over seeds and demands, statistics and plots: `experiments.md`
   (it calls `run_one` in a loop).
 - Other GA settings from the command line: later, if needed.
-- Seq2Seq as a method, two-way roads, two intersections: later updates.
+- Choosing the share of straight, left and right turns: only if an experiment needs
+  it. The weights would then also go into the `run_id`.
+- Measuring the two-way values and writing `results/calibration_two_way.json`:
+  Stage-2 update of [calibration.md](calibration.md).
+- Seq2Seq as a method, two intersections: later updates.
