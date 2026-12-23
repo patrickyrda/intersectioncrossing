@@ -10,8 +10,8 @@ from aim.model import STAGE1_LANES, Vehicle
 
 
 def test_generator_reads_stage1_lanes_from_model() -> None:
-    """The generator uses the model's STAGE1_LANES and no longer has LANES."""
-    assert not hasattr(generator, "LANES")
+    """The generator uses the model's STAGE1_LANES and LANES."""
+    assert generator.LANES is model.LANES
     assert generator.STAGE1_LANES is model.STAGE1_LANES
 
 
@@ -110,3 +110,34 @@ def test_generate_batch_does_not_touch_global_random() -> None:
     expected_state = random.getstate()
     generate_batch(20, seed=5)
     assert random.getstate() == expected_state
+
+
+def test_generate_batch_two_way_example_and_weights() -> None:
+    """Criterion 1: exact two-way spec example; with straight=0 and right=0, all cars turn left."""
+    expected = [
+        Vehicle("L1", "L", "straight", 0.18, 2.0),
+        Vehicle("D1", "D", "left", 1.04, 2.0),
+        Vehicle("R1", "R", "straight", 1.63, 2.0),
+        Vehicle("D2", "D", "left", 1.67, 2.0),
+        Vehicle("L2", "L", "right", 3.46, 2.0),
+    ]
+    assert generate_batch(5, seed=1, two_way=True) == expected
+    only_left = generate_batch(50, seed=1, two_way=True, straight=0, right=0)
+    assert {v.movement for v in only_left} == {"left"}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "names"),
+    [
+        ({"two_way": 1}, ["two_way"]),
+        *(({name: bad}, [name]) for name in model.MOVEMENTS for bad in (-1.0, float("nan"))),
+        ({"straight": 0, "left": 0, "right": 0}, list(model.MOVEMENTS)),
+    ],
+)
+def test_generate_batch_invalid_two_way_args_raise(
+    kwargs: dict[str, float], names: list[str]
+) -> None:
+    """Criterion 2: a bad two_way or weight raises ValueError naming it (all three if all are 0)."""
+    with pytest.raises(ValueError) as error:
+        generate_batch(5, seed=0, **kwargs)
+    assert [name for name in ("two_way", *model.MOVEMENTS) if name in str(error.value)] == names
