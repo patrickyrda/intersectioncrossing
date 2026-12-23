@@ -10,7 +10,7 @@ from aim.crossover import order_crossover
 from aim.fcfs import fcfs
 from aim.fitness import OBJECTIVES, SWITCH_TIME, evaluate
 from aim.model import Vehicle
-from aim.mutation import swap_mutation
+from aim.mutation import MutationWeights, make_mutation
 
 CrossoverFn = Callable[[str, str, random.Random], str]
 MutationFn = Callable[[str, random.Random], str]
@@ -38,6 +38,8 @@ class GAConfig:
     objective: str = "clearing_time"
     switch_time: float = SWITCH_TIME
     top_k: int = 5
+    mutation_weights: MutationWeights = MutationWeights()
+    max_group_size: int = 3
 
     def __post_init__(self) -> None:
         """Validate every field; raise ``ValueError`` naming the faulty field."""
@@ -73,6 +75,17 @@ class GAConfig:
             raise ValueError(f"switch_time must be finite and >= 0, got {self.switch_time!r}")
         if self.top_k < 1:
             raise ValueError(f"top_k must be >= 1, got {self.top_k!r}")
+        if not isinstance(self.mutation_weights, MutationWeights):
+            raise ValueError(
+                "mutation_weights must be a MutationWeights instance, "
+                f"got {self.mutation_weights!r}"
+            )
+        if (
+            isinstance(self.max_group_size, bool)
+            or not isinstance(self.max_group_size, int)
+            or self.max_group_size < 2
+        ):
+            raise ValueError(f"max_group_size must be an int >= 2, got {self.max_group_size!r}")
 
 
 @dataclass(frozen=True)
@@ -121,7 +134,7 @@ def run_ga(
     vehicles: list[Vehicle],
     config: GAConfig | None = None,
     crossover: CrossoverFn = order_crossover,
-    mutation: MutationFn = swap_mutation,
+    mutation: MutationFn | None = None,
 ) -> GAResult:
     """Run the genetic algorithm to find a low-fitness passing-order code.
 
@@ -129,7 +142,9 @@ def run_ga(
         vehicles: Vehicles approaching the intersection; not modified.
         config: Algorithm configuration; ``None`` uses ``GAConfig()``.
         crossover: Crossover operator ``(parent1, parent2, rng) -> child``.
-        mutation: Mutation operator ``(code, rng) -> mutated_code``.
+        mutation: Mutation operator ``(code, rng) -> mutated_code``; ``None``
+            builds ``make_mutation(vehicles, config.mutation_weights,
+            max_group_size=config.max_group_size)``.
 
     Returns:
         A ``GAResult`` containing the best code, top ranked codes, fitness
@@ -138,6 +153,11 @@ def run_ga(
     start_time = time.perf_counter()
     cfg = GAConfig() if config is None else config
     rng = random.Random(cfg.seed)
+    mutation_fn = (
+        make_mutation(vehicles, cfg.mutation_weights, max_group_size=cfg.max_group_size)
+        if mutation is None
+        else mutation
+    )
 
     fcfs_code = fcfs(vehicles)
 
@@ -201,7 +221,7 @@ def run_ga(
             else:
                 child = parent1
             if rng.random() < cfg.mutation_rate:
-                child = mutation(child, rng)
+                child = mutation_fn(child, rng)
             next_population.append(child)
 
         for code in next_population:

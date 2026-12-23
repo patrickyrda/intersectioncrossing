@@ -1,5 +1,7 @@
 """Tests for aim.ga (specs/ga.md#skeleton)."""
 
+import dataclasses
+import json
 import random
 
 import pytest
@@ -11,7 +13,8 @@ from aim.fcfs import fcfs
 from aim.fitness import OBJECTIVES, evaluate
 from aim.ga import GAConfig, GAResult, run_ga
 from aim.generator import generate_batch
-from aim.model import Vehicle
+from aim.model import LANES, MOVEMENTS, Vehicle
+from aim.mutation import MutationWeights, make_mutation, swap_mutation
 
 
 def car(id: str, arrival: float, crossing: float = 2.0) -> Vehicle:
@@ -259,3 +262,154 @@ def test_run_ga_custom_operators_and_zero_elite() -> None:
     assert mutation_calls == 30
     assert res.generations_run == 3
     assert res.best_fitness <= evaluate(fcfs(vehicles), vehicles) + 1e-9
+
+
+def _make_stage2_batch(n_cars: int, seed: int) -> list[Vehicle]:
+    """Build a deterministic random Stage-2 batch of ``n_cars`` vehicles."""
+    rng = random.Random(seed)
+    counts: dict[str, int] = {}
+    vehicles: list[Vehicle] = []
+    time_cursor = 0.0
+    for _ in range(n_cars):
+        lane = rng.choice(LANES)
+        counts[lane] = counts.get(lane, 0) + 1
+        time_cursor += round(rng.uniform(0.0, 0.8), 2)
+        vehicles.append(
+            Vehicle(
+                id=f"{lane}{counts[lane]}",
+                lane=lane,
+                movement=rng.choice(MOVEMENTS),
+                arrival_time=round(time_cursor, 2),
+                crossing_time=2.0,
+            )
+        )
+    return vehicles
+
+
+def test_ga_config_mutation_defaults_and_json_serialization() -> None:
+    """GAConfig defaults mutation_weights and max_group_size and serializes cleanly to JSON."""
+    cfg = GAConfig()
+    assert cfg.mutation_weights == MutationWeights()
+    assert cfg.max_group_size == 3
+    payload = json.dumps(dataclasses.asdict(cfg))
+    decoded = json.loads(payload)
+    assert decoded["max_group_size"] == 3
+    assert decoded["mutation_weights"] == {
+        "swap": 0.25,
+        "insertion": 0.25,
+        "directed": 0.25,
+        "mini_group": 0.25,
+    }
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "field"),
+    [
+        (
+            {
+                "mutation_weights": {
+                    "swap": 0.25,
+                    "insertion": 0.25,
+                    "directed": 0.25,
+                    "mini_group": 0.25,
+                }
+            },
+            "mutation_weights",
+        ),
+        ({"mutation_weights": None}, "mutation_weights"),
+        ({"mutation_weights": "default"}, "mutation_weights"),
+        ({"max_group_size": 1}, "max_group_size"),
+        ({"max_group_size": 0}, "max_group_size"),
+        ({"max_group_size": -1}, "max_group_size"),
+        ({"max_group_size": True}, "max_group_size"),
+        ({"max_group_size": False}, "max_group_size"),
+        ({"max_group_size": 2.5}, "max_group_size"),
+    ],
+)
+def test_ga_config_rejects_invalid_mutation_fields(kwargs: dict[str, object], field: str) -> None:
+    """Invalid mutation_weights or max_group_size raises ValueError naming that field."""
+    with pytest.raises(ValueError, match=field):
+        GAConfig(**kwargs)  # type: ignore[arg-type]
+
+
+def test_run_ga_stage2_spec_example() -> None:
+    """Spec Stage-2 example gives ULR (5.2) for clearing_time and LRU (1.1) for waiting time."""
+    vehicles = [car("L1", 0.0), car("U1", 0.2), car("R1", 0.5)]
+
+    clearing = run_ga(vehicles)
+    assert clearing.best_code == "ULR"
+    assert clearing.best_fitness == pytest.approx(5.2)
+
+    waiting = run_ga(vehicles, GAConfig(objective="average_waiting_time"))
+    assert waiting.best_code == "LRU"
+    assert waiting.best_fitness == pytest.approx(1.1)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_run_ga_default_matches_explicit_make_mutation(seed: int) -> None:
+    """Default mutation=None matches an explicit make_mutation built from GAConfig fields."""
+    vehicles = _make_stage2_batch(8, seed=200 + seed)
+    cfg = GAConfig(
+        pop_size=20,
+        generations=25,
+        patience=10,
+        seed=seed,
+        mutation_weights=MutationWeights(swap=0.1, insertion=0.2, directed=0.5, mini_group=0.2),
+        max_group_size=2,
+    )
+    default_res = run_ga(vehicles, cfg)
+    explicit_res = run_ga(
+        vehicles,
+        cfg,
+        mutation=make_mutation(vehicles, cfg.mutation_weights, max_group_size=cfg.max_group_size),
+    )
+
+    assert default_res.best_code == explicit_res.best_code
+    assert default_res.top_codes == explicit_res.top_codes
+    assert default_res.history == explicit_res.history
+    assert default_res.generations_run == explicit_res.generations_run
+
+
+def test_run_ga_explicit_swap_mutation_reproduces_pre_t31_result() -> None:
+    """Passing mutation=swap_mutation reproduces the pre-T31 Stage-1 GA trajectory."""
+    vehicles = [
+        car("L1", 0.0),
+        car("U1", 0.3),
+        car("L2", 0.7),
+        car("U2", 1.1),
+        car("L3", 1.4),
+        car("U3", 1.8),
+        car("L4", 2.2),
+        car("U4", 2.5),
+        car("L5", 3.0),
+        car("U5", 3.4),
+    ]
+    cfg = GAConfig(pop_size=10, generations=25, patience=10, mutation_rate=0.5, seed=3)
+
+    res = run_ga(vehicles, cfg, mutation=swap_mutation)
+
+    assert res.best_code == "LLLLLUUUUU"
+    assert res.generations_run == 12
+    assert res.history == pytest.approx(
+        [23.0, 22.0, 21.0, 21.0, 21.0, 21.0, 21.0, 21.0, 21.0, 21.0, 21.0, 21.0, 21.0]
+    )
+
+
+@pytest.mark.parametrize("objective", OBJECTIVES)
+@pytest.mark.parametrize("seed", range(10))
+def test_run_ga_stage2_matches_brute_force_and_guarantees(seed: int, objective: str) -> None:
+    """On random Stage-2 batches (2-6 cars), GA matches brute_force and keeps all guarantees."""
+    n_cars = random.Random(seed).randint(2, 6)
+    vehicles = _make_stage2_batch(n_cars, seed=300 + seed)
+    cfg = GAConfig(seed=seed, objective=objective)
+
+    result = run_ga(vehicles, cfg)
+    bf = brute_force(vehicles, objective=objective)
+    fcfs_fitness = evaluate(fcfs(vehicles), vehicles, cfg.objective, cfg.switch_time)
+
+    assert result.best_fitness == pytest.approx(bf.best_fitness)
+    assert len(decode(result.best_code, vehicles)) == len(vehicles)
+    assert result.best_fitness <= fcfs_fitness + 1e-9
+    assert len(result.history) == result.generations_run + 1
+    for prev, curr in zip(result.history, result.history[1:], strict=False):
+        assert curr <= prev
