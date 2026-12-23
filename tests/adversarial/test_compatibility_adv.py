@@ -1,7 +1,7 @@
 """Adversarial tests for aim.compatibility (specs/compatibility.md).
 
-Written by the verifier for issue #59. The author's tests already prove the table, the
-helpers and the argument checks; these cover the two rules of the spec they leave out.
+Written by the verifier for issue #59. The author's tests already prove the table and the two
+vehicle functions; these cover the two rules of the spec they leave out.
 """
 
 import subprocess
