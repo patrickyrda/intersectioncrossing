@@ -23,6 +23,7 @@ import pytest
 import aim
 import aim.controller as controller
 from aim.brute_force import BruteForceResult, brute_force, count_codes
+from aim.compatibility import vehicles_conflict
 from aim.controller import (
     HYBRID_MAX_CODES,
     MAX_STEPS,
@@ -47,7 +48,13 @@ from aim.ga import GAConfig, GAResult, run_ga
 from aim.generator import generate_batch
 from aim.model import STAGE1_LANES, Vehicle, lane_queues
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
-from aim.sumo_network import build_network, find_netconvert, write_routes, write_sumocfg
+from aim.sumo_network import (
+    NetworkConfig,
+    build_network,
+    find_netconvert,
+    write_routes,
+    write_sumocfg,
+)
 
 
 def car(id: str, arrival: float, crossing: float = 2.0) -> Vehicle:
@@ -858,6 +865,26 @@ def test_run_controller_worked_example_ga_and_hybrid(method: str, expected_solve
     assert result.teleports == 0
 
 
+def test_run_controller_stage_2_worked_example_releases_compatible_car_first() -> None:
+    """T36 AC1: R1, compatible with L1 and U1, is released before U1, which waits for L1."""
+    right_turn = dataclasses.replace(car("R1", 11.0), movement="right")
+    cars = [
+        FakeCar(car("L1", 10.0), detect_time=0.4, passing_time=1.4),  # clears J at 11.4
+        FakeCar(car("U1", 10.5), detect_time=0.7, passing_time=1.4),
+        FakeCar(right_turn, detect_time=1.0, passing_time=1.4),  # still in J at 11.4
+    ]
+    env = FakeSumoEnv(cars)
+
+    result = run_controller(env, ControllerConfig(method="fcfs"))  # type: ignore[arg-type]
+
+    assert result.decision_log[-1].code == "LUR"
+    assert [(t, vid) for t, vid, _ in env.release_calls] == [
+        (7.0, "L1"),
+        (8.0, "R1"),
+        (11.4, "U1"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("method", "expected_code", "expected_planned"),
     [
@@ -1187,3 +1214,36 @@ def test_sumo_run_controller_and_save_run_logs(method: str, tmp_path: Path) -> N
     paths = save_run_logs(result, tmp_path / "sumo_output")
     for path in paths.values():
         assert path.is_file() and path.stat().st_size > 0
+
+
+@pytest.mark.sumo
+@requires_sumo
+def test_sumo_two_way_compatible_cars_cross_together(tmp_path: Path) -> None:
+    """T36 AC2: two lanes share J at least once, and never with two cars that conflict."""
+    vehicles = generate_batch(20, seed=0, two_way=True)
+    net_path = build_network(tmp_path, NetworkConfig(two_way=True))
+    rou_path = write_routes(vehicles, tmp_path / "crossing.rou.xml", two_way=True)
+    cfg_path = write_sumocfg(net_path, rou_path, tmp_path / "crossing.sumocfg")
+    by_id = {v.id: v for v in vehicles}
+    together: list[tuple[float, Vehicle, Vehicle]] = []  # cars of two lanes in J at one step
+
+    class CheckedEnv(SumoEnv):
+        """``SumoEnv`` that reads the junction after every step."""
+
+        def step(self) -> StepInfo:
+            info = super().step()
+            inside = [by_id[vid] for vid in self.junction_vehicles()]
+            for a, b in itertools.combinations(inside, 2):
+                if a.lane != b.lane:
+                    together.append((info.time, a, b))
+            return info
+
+    with CheckedEnv(SumoEnvConfig(sumocfg=cfg_path, two_way=True)) as env:
+        result = run_controller(env, ControllerConfig(method="hybrid"))
+
+    assert together
+    assert [(t, a.id, b.id) for t, a, b in together if vehicles_conflict(a, b)] == []
+    assert result.n_vehicles == 20
+    assert all(row.exit_time is not None for row in result.vehicle_log)
+    assert result.collisions == 0
+    assert result.teleports == 0

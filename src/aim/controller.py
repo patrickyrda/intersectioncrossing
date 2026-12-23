@@ -58,7 +58,7 @@ RELEASE_LEAD_TIME: float = 3.0
 """Default lead time (s) before a vehicle's ready time at which it may be released."""
 
 SWITCH_CLEARANCE: float = 0.0
-"""Default extra margin (s) after the last conflicting car exits before switching lanes."""
+"""Default extra margin (s) after a conflicting car leaves the junction."""
 
 MAX_STEPS: int = 100_000
 """Default safety cap on simulation steps."""
@@ -320,8 +320,9 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
     """Drive an already-started ``SumoEnv`` until done or ``config.max_steps`` steps.
 
     Applies event-driven replanning from the real junction state (via ``ready_vehicles``)
-    and enforces the chosen passing order with a zero-collision stage-1 lane interlock.
-    Does not start or close ``env``.
+    and releases together the cars that do not conflict: a car goes only when it conflicts
+    with no car still held ahead of it in the plan and no released car of another lane
+    that has not left the junction. Does not start or close ``env``.
 
     Args:
         env: Running ``SumoEnv`` (or compatible test double).
@@ -337,9 +338,6 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
     run_id = cfg.run_id if cfg.run_id is not None else f"{cfg.method}-s{cfg.seed}"
 
     committed_order: list[Vehicle] = []
-    active_lane: str | None = None
-    last_cleared_lane: str | None = None
-    last_clear_time: float | None = None
     plan_order: list[Vehicle] = []
     known_ids: set[str] = set()
     planned_entry_times: dict[str, float] = {}
@@ -361,11 +359,6 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
         in_junction = set(env.junction_vehicles())
         records = env.vehicle_records()
         entries = {r.id: r.entry_time for r in records}
-        lanes_by_id = (
-            {c.id: c.lane for c in committed_order}
-            | {v.id: v.lane for v in waiting}
-            | {r.id: r.lane for r in records}
-        )
 
         # 3. Retire exited committed vehicles
         still_committed: list[Vehicle] = []
@@ -388,10 +381,6 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
                 committed_order.append(
                     Vehicle(r.id, r.lane, r.movement, r.arrival_time, r.crossing_time)
                 )
-        if active_lane is not None and not committed_order and not in_junction:
-            last_cleared_lane = active_lane
-            last_clear_time = t
-            active_lane = None
 
         # 4. Register and hold newly detected vehicles
         newly_detected_ids: set[str] = set()
@@ -402,7 +391,6 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
                 held = env.hold_vehicle(vehicle.id)
                 if not held:
                     committed_order.append(vehicle)
-                    active_lane = vehicle.lane
 
         # 5. Filter uncommitted vehicles
         committed_ids = {v.id for v in committed_order}
@@ -440,30 +428,24 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
             for passage in schedule(plan_order, switch_time=cfg.switch_time):
                 planned_entry_times[passage.vehicle.id] = passage.entry_time
 
-        # 7. Enforce passing order (release eligible head cars)
-        while plan_order:
-            head = plan_order[0]
-            if committed_order or in_junction:
-                safe = active_lane == head.lane and all(
-                    lanes_by_id.get(vid) == head.lane for vid in in_junction
-                )
+        # 7. Release every car that conflicts with nobody ahead of it
+        waiting_ahead: list[Vehicle] = []
+        for v in plan_order:
+            on_time = t + _TIME_TOL >= v.arrival_time - cfg.release_lead_time
+            held_ahead = any(vehicles_conflict(w, v) for w in waiting_ahead)
+            committed = any(c.lane != v.lane and vehicles_conflict(c, v) for c in committed_order)
+            just_left = any(
+                p.vehicle.lane != v.lane
+                and vehicles_conflict(p.vehicle, v)
+                and t + _TIME_TOL < left + cfg.switch_clearance_s
+                for p, left in crossed
+            )
+            if on_time and not (held_ahead or committed or just_left):
+                env.release_vehicle(v.id)
+                committed_order.append(v)  # the next cars of the plan are checked against it
             else:
-                safe = (
-                    last_cleared_lane is None
-                    or last_cleared_lane == head.lane
-                    or (
-                        last_clear_time is not None
-                        and t + _TIME_TOL >= last_clear_time + cfg.switch_clearance_s
-                    )
-                )
-            if not safe:
-                break
-            if t + _TIME_TOL < head.arrival_time - cfg.release_lead_time:
-                break
-            env.release_vehicle(head.id)
-            plan_order.pop(0)
-            committed_order.append(head)
-            active_lane = head.lane
+                waiting_ahead.append(v)
+        plan_order = waiting_ahead
 
     final_records = sorted(env.vehicle_records(), key=lambda r: (r.arrival_time, r.id))
     vehicle_log = [
