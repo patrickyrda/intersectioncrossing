@@ -42,9 +42,11 @@ from aim.sumo_env import (
     find_sumo,
 )
 from aim.sumo_network import (
+    EXIT_EDGES,
     INCOMING_EDGES,
     MAX_SPEED,
     STEP_LENGTH,
+    NetworkConfig,
     VehicleTypeConfig,
     build_network,
     find_netconvert,
@@ -91,8 +93,8 @@ class TraciImportRecorder(importlib.abc.MetaPathFinder):
 
 
 def test_sumo_env_reads_stage1_lanes_from_model() -> None:
-    """T24 AC1: sumo_env uses the model's STAGE1_LANES and no longer has LANES."""
-    assert not hasattr(sumo_env, "LANES")
+    """T24 AC1: sumo_env uses the model's STAGE1_LANES and LANES."""
+    assert sumo_env.LANES is model.LANES
     assert sumo_env.STAGE1_LANES is model.STAGE1_LANES
 
 
@@ -117,6 +119,7 @@ def test_constants_error_and_frozen_dataclasses_match_spec() -> None:
             ("disable_right_of_way", True),
             ("seed", None),
             ("extra_args", ()),
+            ("two_way", False),
         ],
         VehicleRecord: [
             (name, no_default)
@@ -194,7 +197,7 @@ def test_invalid_config_values_raise_value_error_naming_field(
 
 
 def test_config_accepts_boundary_values_unchanged() -> None:
-    """Edge case: zero stop_margin, seed 0 and every optional field set are accepted as given."""
+    """Edge case: zero stop_margin, seed 0 and every optional field but two_way set are kept."""
     config = SumoEnvConfig(
         sumocfg=CFG,
         gui=True,
@@ -206,7 +209,7 @@ def test_config_accepts_boundary_values_unchanged() -> None:
         seed=0,
         extra_args=("--quit-on-end",),
     )
-    expected = (CFG, True, 0.05, 50.0, 1.5, 0.0, False, 0, ("--quit-on-end",))
+    expected = (CFG, True, 0.05, 50.0, 1.5, 0.0, False, 0, ("--quit-on-end",), False)
     assert dataclasses.astuple(config) == expected
 
 
@@ -316,6 +319,15 @@ def test_estimate_arrival_time_worked_example_and_bounds() -> None:
         previous = arrivals[-1] if arrivals else None
         arrivals.append(estimate_arrival_time(2.0, 100.0, 195.0, 10.0, previous))
     assert all(behind > ahead for ahead, behind in itertools.pairwise(arrivals))
+
+
+def test_estimate_arrival_time_adds_the_braking_time_of_a_turn() -> None:
+    """T34 AC1: a turn adds its braking time, unless the car is already slower than it."""
+    turning = estimate_arrival_time(**EXAMPLE_ARGS, turn_speed=6.0, decel=4.5)
+    assert turning == pytest.approx(19.678, abs=5e-4)
+    assert estimate_arrival_time(**EXAMPLE_ARGS, turn_speed=12.0, decel=4.5) == 19.5
+    with pytest.raises(ValueError, match="decel"):
+        estimate_arrival_time(**EXAMPLE_ARGS, turn_speed=6.0)
 
 
 @pytest.mark.parametrize(
@@ -1093,3 +1105,42 @@ def test_sumo_release_while_approaching_never_brakes_and_enters_on_time(
     ]
     assert speeds, "the car never appeared on its approach lane in the FCD output"
     assert min(speeds) >= 0.9 * v_free
+
+
+@pytest.mark.sumo
+@requires_sumo
+@pytest.mark.parametrize("max_speed", [13.89, 19.44])
+def test_sumo_two_way_cars_enter_on_time_and_clear_the_junction(
+    max_speed: float, tmp_path: Path
+) -> None:
+    """T34 AC2: the 12 manoeuvres, released 3 s before arrival, enter and exit on time."""
+    cars = [
+        Vehicle(f"{lane}_{movement}", lane, movement, 20.0 * i, 2.0)
+        for i, (lane, movement) in enumerate(EXIT_EDGES)
+    ]
+    net_path = build_network(tmp_path, NetworkConfig(max_speed=max_speed, two_way=True))
+    vtype = VehicleTypeConfig(max_speed=max_speed)
+    rou_path = write_routes(cars, tmp_path / "crossing.rou.xml", vtype, two_way=True)
+    cfg = write_sumocfg(net_path, rou_path, tmp_path / "crossing.sumocfg")
+
+    with SumoEnv(SumoEnvConfig(sumocfg=cfg, two_way=True)) as env:
+
+        def hold_then_release(info: StepInfo) -> bool:
+            """Hold every car until 3 s before its arrival; return whether all have left."""
+            for car in env.waiting_vehicles():
+                if info.time >= car.arrival_time - 3.0:
+                    env.release_vehicle(car.id)
+                else:
+                    assert env.hold_vehicle(car.id)
+            return info.min_expected == 0
+
+        step_until(env, hold_then_release)
+
+    records = env.vehicle_records()
+    expected = [(car.id, car.lane, car.movement) for car in cars]
+    assert [(r.id, r.lane, r.movement) for r in records] == expected
+    for r in records:
+        assert r.entry_time is not None and r.exit_time is not None, r
+        assert r.arrival_time - TOLERANCE <= r.entry_time, r
+        assert r.entry_time <= r.arrival_time + 0.2 + TOLERANCE, r
+        assert r.exit_time - r.entry_time <= 3.0 + TOLERANCE, r
