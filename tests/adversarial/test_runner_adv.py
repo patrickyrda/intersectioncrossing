@@ -77,13 +77,14 @@ def test_four_methods_get_identical_route_files_and_demands_do_not_overwrite(
     root = tmp_path / "sumo" / "runs"
     for rate in (0.2, 0.1):
         texts = {
-            (root / f"{m}-r{rate}-s5" / "crossing.rou.xml").read_bytes() for m in runner.RUN_METHODS
+            next(root.glob(f"{m}-r{rate}-*s5/crossing.rou.xml")).read_bytes()
+            for m in runner.RUN_METHODS
         }
         assert len(texts) == 1, rate
         for m in runner.RUN_METHODS:
-            assert (root / f"{m}-r{rate}-s5" / "crossing.sumocfg").is_file()
-    a = (root / "fcfs-r0.2-s5" / "crossing.rou.xml").read_bytes()
-    b = (root / "fcfs-r0.1-s5" / "crossing.rou.xml").read_bytes()
+            assert next(root.glob(f"{m}-r{rate}-*s5/crossing.sumocfg")).is_file()
+    a = next(root.glob("fcfs-r0.2-*s5/crossing.rou.xml")).read_bytes()
+    b = next(root.glob("fcfs-r0.1-*s5/crossing.rou.xml")).read_bytes()
     assert a != b
 
 

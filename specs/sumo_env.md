@@ -407,10 +407,12 @@ The Stage-1 module already exists. For Stage 2:
    Spec: `specs/sumo_env.md`.
    Depends on: the Stage-2 model and the two-way network of
    [sumo_network.md](sumo_network.md) (`EXIT_EDGES`, `two_way`).
-   Every existing test keeps passing unchanged, except two asserts:
+   Every existing test keeps passing unchanged, except three asserts:
    - `test_sumo_env_reads_stage1_lanes_from_model`: the module now also has `LANES`;
    - `test_constants_error_and_frozen_dataclasses_match_spec`: the fields of
-     `SumoEnvConfig` end with `("two_way", False)`.
+     `SumoEnvConfig` end with `("two_way", False)`;
+   - `test_config_accepts_boundary_values_unchanged`: the expected tuple ends with
+     `False`.
 
 ## Not in this spec
 - Building `.net.xml`, `.rou.xml` and `.sumocfg`:
