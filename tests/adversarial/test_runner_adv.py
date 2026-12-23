@@ -1,5 +1,11 @@
-"""Verifier tests for ``aim.runner.run_one`` (specs/run.md#run_one), without SUMO."""
+"""Verifier tests for ``aim.runner.run_one`` (specs/run.md#run_one).
 
+Only the test of the two-way light needs SUMO.
+"""
+
+import importlib.util
+import os
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -8,7 +14,8 @@ import pytest
 
 from aim import runner
 from aim.fitness import SWITCH_TIME
-from aim.sumo_env import DEFAULT_CROSSING_TIME
+from aim.sumo_env import DEFAULT_CROSSING_TIME, find_sumo
+from aim.sumo_network import find_netconvert
 
 
 def _fake_sumo(monkeypatch: pytest.MonkeyPatch, result: Any) -> list[str]:
@@ -118,3 +125,63 @@ def test_near_miss_method_names_are_rejected_before_anything(
         runner.run_one(method, seed=0, arrival_rate=0.2, crossing_time=2.0, switch_time=1.0)
     assert calls == []
     assert list(tmp_path.iterdir()) == []
+
+
+def _sumo_installed() -> bool:
+    """Return whether sumo, netconvert and traci are all installed."""
+    try:
+        find_sumo()
+        find_netconvert()
+    except FileNotFoundError:
+        return False
+    tools = Path(os.environ.get("SUMO_HOME", "")) / "tools" / "traci"
+    return tools.is_dir() or importlib.util.find_spec("traci") is not None
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_installed(), reason="SUMO or traci is not installed")
+def test_two_way_light_run_has_the_four_phases_of_the_spec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Risk: a two-way ``traffic_lights`` run without the light of specs/baseline_lights.md
+    (a "priority" junction, or another program after a SUMO update), so our methods are
+    compared with the wrong baseline. The other tests do not see it: the cars also cross
+    safely without a light, and the mocked two-way row only runs ``ga``.
+    """
+    monkeypatch.chdir(tmp_path)
+    result = runner.run_one(
+        "traffic_lights",
+        seed=0,
+        arrival_rate=0.2,
+        crossing_time=DEFAULT_CROSSING_TIME,
+        switch_time=SWITCH_TIME,
+        n_cars=4,
+        two_way=True,
+    )
+    net = ET.parse(tmp_path / "sumo" / "runs" / result.run_id / "crossing.net.xml").getroot()
+    # Link index -> (lane label, SUMO direction "s", "l" or "r").
+    links = {
+        int(c.attrib["linkIndex"]): (c.attrib["from"][0], c.attrib["dir"])
+        for c in net.iter("connection")
+        if c.get("tl") == "J"
+    }
+    assert len(links) == 12
+    phases = [
+        (float(p.attrib["duration"]), {links[i]: s for i, s in enumerate(p.attrib["state"])})
+        for p in net.iter("phase")
+    ]
+
+    def signals(lanes: str, straight_right: str, left: str) -> dict[tuple[str, str], str]:
+        """Return the signal of the 12 links: red, except for the given lanes."""
+        return {
+            (lane, turn): "r" if lane not in lanes else left if turn == "l" else straight_right
+            for lane, turn in links.values()
+        }
+
+    # "g" is a green that gives way: a left turn waits for the oncoming cars.
+    assert phases == [
+        (42.0, signals("UD", "G", "g")),
+        (3.0, signals("UD", "y", "y")),
+        (42.0, signals("LR", "G", "g")),
+        (3.0, signals("LR", "y", "y")),
+    ]
