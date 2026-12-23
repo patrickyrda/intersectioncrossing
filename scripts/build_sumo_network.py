@@ -30,14 +30,25 @@ from aim.sumo_network import (
 )
 
 DEFAULT_OUT_DIR = Path("sumo") / "stage1"
+DEFAULT_STAGE2_OUT_DIR = Path("sumo") / "stage2"
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Return the command-line parser with the spec defaults."""
     parser = argparse.ArgumentParser(
-        description="Build a runnable stage-1 SUMO scenario (.net.xml, .rou.xml, .sumocfg)."
+        description="Build a runnable SUMO scenario (.net.xml, .rou.xml, .sumocfg)."
     )
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="output directory")
+    parser.add_argument(
+        "--two-way",
+        action="store_true",
+        help="build the stage-2 two-way crossing (4 lanes, 12 manoeuvres)",
+    )
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="output directory (default: sumo/stage1, or sumo/stage2 with --two-way)",
+    )
     parser.add_argument("--prefix", default="crossing", help="file name prefix")
     parser.add_argument(
         "--road-length", type=float, default=ROAD_LENGTH, help="length of each road arm (m)"
@@ -87,14 +98,18 @@ def build_scenario(args: argparse.Namespace) -> tuple[Path, Path, Path]:
         road_length=args.road_length,
         max_speed=args.max_speed,
         junction_type=args.junction_type,
+        two_way=args.two_way,
     )
     vtype = VehicleTypeConfig(max_speed=args.max_speed)
     sim_config = SimConfig(step_length=args.step_length, end_time=args.end_time)
-    out_dir = Path(args.out_dir)
+    default_out_dir = DEFAULT_STAGE2_OUT_DIR if args.two_way else DEFAULT_OUT_DIR
+    out_dir = default_out_dir if args.out_dir is None else Path(args.out_dir)
 
     net_path = build_network(out_dir, net_config, prefix=args.prefix)
     vehicles = generate_batch(n_cars=args.n_cars, seed=args.seed, arrival_rate=args.arrival_rate)
-    rou_path = write_routes(vehicles, out_dir / f"{args.prefix}.rou.xml", vtype)
+    rou_path = write_routes(
+        vehicles, out_dir / f"{args.prefix}.rou.xml", vtype, two_way=args.two_way
+    )
     cfg_path = write_sumocfg(net_path, rou_path, out_dir / f"{args.prefix}.sumocfg", sim_config)
     return net_path, rou_path, cfg_path
 
