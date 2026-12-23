@@ -1,8 +1,8 @@
-"""One stage-1 SUMO run for any method, with its raw logs saved.
+"""One SUMO run for any method, on one-way or two-way roads, with its raw logs saved.
 
 See ``specs/run.md#run_one``. ``run_one`` is the single way to launch our methods
-(``"fcfs"``, ``"ga"``, ``"hybrid"``) and the traffic-light baseline. It never reads
-``results/calibration.json``: the caller passes ``crossing_time`` and ``switch_time``.
+(``"fcfs"``, ``"ga"``, ``"hybrid"``) and the traffic-light baseline. It never reads a
+calibration file: the caller passes ``crossing_time`` and ``switch_time``.
 """
 
 from pathlib import Path
@@ -35,9 +35,24 @@ LOGS_DIR: str = "sumo_output"
 """Base directory of the raw run logs (``<dir>/<run_id>/``)."""
 
 
-def make_run_id(method: str, seed: int, arrival_rate: float) -> str:
-    """Return the run identifier ``f"{method}-r{arrival_rate}-s{seed}"``."""
-    return f"{method}-r{arrival_rate}-s{seed}"
+def make_run_id(
+    method: str,
+    seed: int,
+    arrival_rate: float,
+    crossing_time: float,
+    switch_time: float,
+    n_cars: int,
+    two_way: bool,
+) -> str:
+    """Return the run identifier, e.g. ``"ga-r0.2-n60-ct1.75-st0.65-s3"``.
+
+    It contains every input of ``run_one`` except ``gui``, so two different runs never
+    overwrite each other. On two-way roads it starts with ``"two_way-"``. ``:g`` writes the
+    times without rounding noise (``0.6499999999999999`` gives ``0.65``).
+    """
+    prefix = "two_way-" if two_way else ""
+    times = f"ct{crossing_time:g}-st{switch_time:g}"
+    return f"{prefix}{method}-r{arrival_rate}-n{n_cars}-{times}-s{seed}"
 
 
 def run_one(
@@ -48,8 +63,9 @@ def run_one(
     switch_time: float,
     n_cars: int = 60,
     gui: bool = False,
+    two_way: bool = False,
 ) -> RunResult:
-    """Build the stage-1 scenario, run one method in SUMO and save its raw logs.
+    """Build the scenario, run one method in SUMO and save its raw logs.
 
     Args:
         method: ``"fcfs"``, ``"ga"``, ``"hybrid"`` or ``"traffic_lights"``.
@@ -59,6 +75,8 @@ def run_one(
         switch_time: Switching time (s) between conflicting movements (our methods only).
         n_cars: Number of cars of the batch.
         gui: Open ``sumo-gui`` instead of ``sumo``.
+        two_way: ``True`` for two-way roads (4 lanes, turns), ``False`` for one-way roads.
+            Set here only, so the network, the cars and ``SumoEnv`` always agree.
 
     Returns:
         The ``RunResult`` of the run (collisions and teleports are reported, not raised).
@@ -71,13 +89,17 @@ def run_one(
         raise ValueError(f"method must be one of {RUN_METHODS}, got {method!r}")
 
     is_lights = method == "traffic_lights"
-    run_id = make_run_id(method, seed, arrival_rate)
+    run_id = make_run_id(method, seed, arrival_rate, crossing_time, switch_time, n_cars, two_way)
     scenario_dir = SCENARIO_ROOT / run_id
 
     junction_type = "traffic_light" if is_lights else "priority"
-    net_path = build_network(scenario_dir, NetworkConfig(junction_type=junction_type))
+    net_path = build_network(
+        scenario_dir, NetworkConfig(junction_type=junction_type, two_way=two_way)
+    )
     rou_path = write_routes(
-        generate_batch(n_cars, seed, arrival_rate), scenario_dir / "crossing.rou.xml"
+        generate_batch(n_cars, seed, arrival_rate, two_way=two_way),
+        scenario_dir / "crossing.rou.xml",
+        two_way=two_way,
     )
     cfg_path = write_sumocfg(net_path, rou_path, scenario_dir / "crossing.sumocfg")
 
@@ -87,6 +109,7 @@ def run_one(
         crossing_time=crossing_time,
         disable_right_of_way=not is_lights,
         seed=seed,
+        two_way=two_way,
     )
     with SumoEnv(env_config) as env:
         if is_lights:

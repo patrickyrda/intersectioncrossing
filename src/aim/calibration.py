@@ -17,6 +17,7 @@ from aim.controller import VehicleLogRow
 
 __all__ = [
     "CALIBRATION_PATH",
+    "CALIBRATION_TWO_WAY_PATH",
     "MIN_SAMPLES",
     "MIN_WAITING_TIME",
     "compute_calibration",
@@ -26,6 +27,9 @@ __all__ = [
 
 CALIBRATION_PATH: Path = Path("results/calibration.json")
 """Default location of the single calibrated-parameters file."""
+
+CALIBRATION_TWO_WAY_PATH: Path = Path("results/calibration_two_way.json")
+"""Location of the calibrated-parameters file of the two-way roads."""
 
 MIN_WAITING_TIME: float = 0.3
 """Minimum follower waiting time (s) for a consecutive entry pair to be sampled."""
