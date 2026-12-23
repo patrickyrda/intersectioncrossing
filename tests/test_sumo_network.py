@@ -16,13 +16,16 @@ import pytest
 
 import aim.sumo_network as sumo_network
 from aim import model
+from aim.compatibility import COMPATIBLE_PAIRS
 from aim.generator import generate_batch
-from aim.model import STAGE1_LANES, Vehicle
+from aim.model import LANES, MOVEMENTS, STAGE1_LANES, Vehicle
 from aim.sumo_network import (
     COLLISION_ACTIONS,
+    EXIT_EDGES,
     INCOMING_EDGES,
     JUNCTION_ID,
     JUNCTION_TYPES,
+    MANOEUVRE_ROUTE_IDS,
     MAX_SPEED,
     OUTGOING_EDGES,
     ROAD_LENGTH,
@@ -71,15 +74,15 @@ def _cfg_value(root: ET.Element, xpath: str) -> str:
 
 
 def test_sumo_network_reads_stage1_lanes_from_model() -> None:
-    """T24 AC1: sumo_network uses the model's STAGE1_LANES and no longer has LANES."""
-    assert not hasattr(sumo_network, "LANES")
+    """sumo_network reads LANES and STAGE1_LANES directly from aim.model."""
+    assert sumo_network.LANES is model.LANES
     assert sumo_network.STAGE1_LANES is model.STAGE1_LANES
 
 
 def test_public_constants_match_spec() -> None:
     assert JUNCTION_ID == "J"
-    assert INCOMING_EDGES == {"L": "L_in", "U": "U_in"}
-    assert OUTGOING_EDGES == {"L": "L_out", "U": "U_out"}
+    assert INCOMING_EDGES == {"L": "L_in", "R": "R_in", "U": "U_in", "D": "D_in"}
+    assert OUTGOING_EDGES == {"L": "L_out", "R": "R_out", "U": "U_out", "D": "D_out"}
     assert ROUTE_IDS == {"L": "route_L", "U": "route_U"}
     assert JUNCTION_TYPES == ("priority", "right_before_left", "traffic_light")
     assert COLLISION_ACTIONS == ("warn", "remove", "teleport", "none")
@@ -718,7 +721,8 @@ def test_build_script_defaults_write_scenario(
     script = _load_build_script()
     args = script.build_parser().parse_args([])
     assert vars(args) == {
-        "out_dir": Path("sumo") / "stage1",
+        "two_way": False,
+        "out_dir": None,
         "prefix": "crossing",
         "road_length": 200.0,
         "max_speed": 13.89,
@@ -898,6 +902,296 @@ def test_sumo_runs_scenario_without_route_or_connection_warnings(
         check=False,
     )
 
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    bad_warnings = [
+        line
+        for line in output.splitlines()
+        if "warning" in line.lower()
+        and any(word in line.lower() for word in ("sort", "connection", "route"))
+    ]
+    assert bad_warnings == []
+
+
+# --- Stage-2 two-way crossing tests ------------------------------------------
+
+
+def test_stage2_constants_match_spec() -> None:
+    """EXIT_EDGES and MANOEUVRE_ROUTE_IDS have the 12 spec entries in LANES x MOVEMENTS order."""
+    expected_keys = [(lane, movement) for lane in LANES for movement in MOVEMENTS]
+    assert list(EXIT_EDGES.keys()) == expected_keys
+    assert EXIT_EDGES == {
+        ("L", "straight"): "L_out",
+        ("L", "left"): "D_out",
+        ("L", "right"): "U_out",
+        ("R", "straight"): "R_out",
+        ("R", "left"): "U_out",
+        ("R", "right"): "D_out",
+        ("U", "straight"): "U_out",
+        ("U", "left"): "L_out",
+        ("U", "right"): "R_out",
+        ("D", "straight"): "D_out",
+        ("D", "left"): "R_out",
+        ("D", "right"): "L_out",
+    }
+    assert list(MANOEUVRE_ROUTE_IDS.keys()) == expected_keys
+    assert MANOEUVRE_ROUTE_IDS == {
+        (lane, movement): f"route_{lane}_{movement}" for lane in LANES for movement in MOVEMENTS
+    }
+    assert ROUTE_IDS == {"L": "route_L", "U": "route_U"}
+
+
+def test_network_config_two_way_default_and_validation() -> None:
+    """NetworkConfig().two_way is False; non-bool values raise ValueError naming two_way."""
+    assert NetworkConfig().two_way is False
+    assert NetworkConfig(two_way=True).two_way is True
+    for bad in (1, "yes", None):
+        with pytest.raises(ValueError, match="two_way"):
+            NetworkConfig(two_way=bad)  # type: ignore[arg-type]
+
+
+def test_write_plain_xml_stage2_worked_example(tmp_path: Path) -> None:
+    """Stage-2 plain XML keeps Stage-1 nodes and writes 8 right-spread edges and 12 connections."""
+    s1_nod, _, _ = write_plain_xml(tmp_path / "stage1")
+    nod_path, edg_path, con_path = write_plain_xml(tmp_path / "stage2", NetworkConfig(two_way=True))
+
+    assert nod_path.read_text(encoding="utf-8") == s1_nod.read_text(encoding="utf-8")
+
+    edges = [dict(el.attrib) for el in ET.parse(edg_path).getroot()]
+    expected_edges = [
+        ("L_in", "W", "J"),
+        ("L_out", "J", "E"),
+        ("R_in", "E", "J"),
+        ("R_out", "J", "W"),
+        ("U_in", "N", "J"),
+        ("U_out", "J", "S"),
+        ("D_in", "S", "J"),
+        ("D_out", "J", "N"),
+    ]
+    assert edges == [
+        {
+            "id": eid,
+            "from": f_node,
+            "to": t_node,
+            "numLanes": "1",
+            "speed": "13.89",
+            "spreadType": "right",
+        }
+        for eid, f_node, t_node in expected_edges
+    ]
+
+    connections = [dict(el.attrib) for el in ET.parse(con_path).getroot()]
+    assert connections == [
+        {"from": "L_in", "to": "L_out", "fromLane": "0", "toLane": "0"},
+        {"from": "L_in", "to": "D_out", "fromLane": "0", "toLane": "0"},
+        {"from": "L_in", "to": "U_out", "fromLane": "0", "toLane": "0"},
+        {"from": "R_in", "to": "R_out", "fromLane": "0", "toLane": "0"},
+        {"from": "R_in", "to": "U_out", "fromLane": "0", "toLane": "0"},
+        {"from": "R_in", "to": "D_out", "fromLane": "0", "toLane": "0"},
+        {"from": "U_in", "to": "U_out", "fromLane": "0", "toLane": "0"},
+        {"from": "U_in", "to": "L_out", "fromLane": "0", "toLane": "0"},
+        {"from": "U_in", "to": "R_out", "fromLane": "0", "toLane": "0"},
+        {"from": "D_in", "to": "D_out", "fromLane": "0", "toLane": "0"},
+        {"from": "D_in", "to": "R_out", "fromLane": "0", "toLane": "0"},
+        {"from": "D_in", "to": "L_out", "fromLane": "0", "toLane": "0"},
+    ]
+    pairs = {(c["from"], c["to"]) for c in connections}
+    for uturn in (("L_in", "R_out"), ("R_in", "L_out"), ("U_in", "D_out"), ("D_in", "U_out")):
+        assert uturn not in pairs
+
+
+def test_write_routes_stage2_worked_example_empty_and_stage1_car(tmp_path: Path) -> None:
+    """Stage-2 write_routes emits 12 routes, sorts vehicles, handles empty and Stage-1 cars."""
+    vehicles = [
+        Vehicle("L1", "L", "left", 0.5, 2.0),
+        Vehicle("R1", "R", "right", 0.0, 2.0),
+    ]
+    snapshot = list(vehicles)
+    out_path = tmp_path / "stage2.rou.xml"
+    write_routes(vehicles, out_path, two_way=True)
+    assert vehicles == snapshot
+
+    root = ET.parse(out_path).getroot()
+    expected_routes = [
+        {
+            "id": MANOEUVRE_ROUTE_IDS[(lane, movement)],
+            "edges": f"{INCOMING_EDGES[lane]} {EXIT_EDGES[(lane, movement)]}",
+        }
+        for lane in LANES
+        for movement in MOVEMENTS
+    ]
+    assert [dict(el.attrib) for el in root.findall("route")] == expected_routes
+    assert [dict(el.attrib) for el in root.findall("vehicle")] == [
+        {
+            "id": "R1",
+            "type": "car",
+            "route": "route_R_right",
+            "depart": "0",
+            "departLane": "0",
+            "departSpeed": "max",
+            "departPos": "base",
+        },
+        {
+            "id": "L1",
+            "type": "car",
+            "route": "route_L_left",
+            "depart": "0.5",
+            "departLane": "0",
+            "departSpeed": "max",
+            "departPos": "base",
+        },
+    ]
+
+    empty_path = tmp_path / "empty_s2.rou.xml"
+    write_routes([], empty_path, two_way=True)
+    empty_root = ET.parse(empty_path).getroot()
+    assert [dict(el.attrib) for el in empty_root.findall("route")] == expected_routes
+    assert empty_root.findall("vehicle") == []
+
+    s1_car_path = tmp_path / "s1_car_in_s2.rou.xml"
+    write_routes([make_vehicle("L1", "L", 1.0)], s1_car_path, two_way=True)
+    s1_root = ET.parse(s1_car_path).getroot()
+    veh = s1_root.find("vehicle")
+    assert veh is not None and veh.attrib["route"] == "route_L_straight"
+
+
+def test_write_routes_stage1_and_stage2_validation_errors(tmp_path: Path) -> None:
+    """write_routes validates two_way, duplicate IDs, then lane and movement in both modes."""
+    for bad_two_way in (1, "yes", None):
+        with pytest.raises(ValueError, match="two_way"):
+            write_routes([], tmp_path / "bad_tw.rou.xml", two_way=bad_two_way)  # type: ignore[arg-type]
+
+    # two_way=False: R straight -> lane; L left -> movement; duplicate ID -> vehicles.
+    with pytest.raises(ValueError, match="lane"):
+        write_routes([Vehicle("R1", "R", "straight", 0.0, 2.0)], tmp_path / "s1_lane.rou.xml")
+    with pytest.raises(ValueError, match="movement"):
+        write_routes([Vehicle("L1", "L", "left", 0.0, 2.0)], tmp_path / "s1_mov.rou.xml")
+
+    # two_way=True: stand-in with lane "X" -> lane; ("L", "uturn") -> movement; dup ID -> vehicles.
+    bad_lane = SimpleNamespace(id="X1", lane="X", movement="straight", arrival_time=0.0)
+    with pytest.raises(ValueError, match="lane"):
+        write_routes([bad_lane], tmp_path / "s2_lane.rou.xml", two_way=True)  # type: ignore[list-item]
+    bad_mov = SimpleNamespace(id="L1", lane="L", movement="uturn", arrival_time=0.0)
+    with pytest.raises(ValueError, match="movement"):
+        write_routes([bad_mov], tmp_path / "s2_mov.rou.xml", two_way=True)  # type: ignore[list-item]
+    dup_s2 = [Vehicle("R1", "R", "left", 0.0, 2.0), Vehicle("R1", "D", "right", 1.0, 2.0)]
+    with pytest.raises(ValueError, match="vehicles"):
+        write_routes(dup_s2, tmp_path / "s2_dup.rou.xml", two_way=True)
+
+
+def test_build_script_two_way_default_and_custom_out_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_netconvert: FakeNetconvert
+) -> None:
+    """--two-way writes into sumo/stage2 by default (or --out-dir X) with 8 edges and 12 routes."""
+    script = _load_build_script()
+    monkeypatch.chdir(tmp_path)
+
+    assert script.main(["--two-way"]) == 0
+    out_dir = tmp_path / "sumo" / "stage2"
+    for suffix in ("net.xml", "rou.xml", "sumocfg"):
+        assert (out_dir / f"crossing.{suffix}").is_file()
+
+    _, edg_path, con_path = _plain_xml_paths(out_dir)
+    edges = list(ET.parse(edg_path).getroot())
+    assert len(edges) == 8
+    assert all(el.attrib["spreadType"] == "right" for el in edges)
+    assert len(list(ET.parse(con_path).getroot())) == 12
+
+    rou_root = ET.parse(out_dir / "crossing.rou.xml").getroot()
+    assert len(rou_root.findall("route")) == 12
+    expected = generate_batch(n_cars=20, seed=0, arrival_rate=0.2)
+    emitted = [(el.attrib["id"], el.attrib["route"]) for el in rou_root.findall("vehicle")]
+    assert emitted == [(v.id, f"route_{v.lane}_straight") for v in expected]
+
+    custom_dir = tmp_path / "custom_stage2"
+    assert script.main(["--two-way", "--out-dir", str(custom_dir)]) == 0
+    for suffix in ("net.xml", "rou.xml", "sumocfg"):
+        assert (custom_dir / f"crossing.{suffix}").is_file()
+
+
+@pytest.mark.sumo
+@requires_sumo
+@pytest.mark.parametrize("junction_type", ["priority", "traffic_light"])
+def test_build_network_stage2_with_sumo_compiles_and_foes_match_compatibility(
+    tmp_path: Path, junction_type: str
+) -> None:
+    """Stage-2 .net.xml has 8 edges, 12 connections and foes matching COMPATIBLE_PAIRS."""
+    net_path = build_network(tmp_path, NetworkConfig(junction_type=junction_type, two_way=True))
+    root = ET.parse(net_path).getroot()
+
+    edge_ids = {
+        el.attrib["id"] for el in root.findall("edge") if el.attrib.get("function") != "internal"
+    }
+    assert edge_ids == {"L_in", "L_out", "R_in", "R_out", "U_in", "U_out", "D_in", "D_out"}
+
+    junction = root.find(f"junction[@id='{JUNCTION_ID}']")
+    assert junction is not None
+
+    non_internal_conns = [
+        el for el in root.findall("connection") if not el.attrib["from"].startswith(":")
+    ]
+    assert len(non_internal_conns) == 12
+
+    edge_pair_to_manoeuvre = {
+        (INCOMING_EDGES[lane], EXIT_EDGES[(lane, movement)]): (lane, movement)
+        for lane in LANES
+        for movement in MOVEMENTS
+    }
+    index_to_manoeuvre: dict[int, tuple[str, str]] = {}
+    for conn in non_internal_conns:
+        pair = (conn.attrib["from"], conn.attrib["to"])
+        assert pair in edge_pair_to_manoeuvre, f"unexpected connection {pair}"
+        via = conn.attrib["via"]
+        prefix = f":{JUNCTION_ID}_"
+        assert via.startswith(prefix) and via.endswith("_0"), f"unexpected via {via!r}"
+        req_idx = int(via[len(prefix) : -2])
+        index_to_manoeuvre[req_idx] = edge_pair_to_manoeuvre[pair]
+    assert set(index_to_manoeuvre) == set(range(12))
+
+    foes_by_index = {
+        int(req.attrib["index"]): req.attrib["foes"] for req in junction.findall("request")
+    }
+    assert set(foes_by_index) == set(range(12))
+
+    checked = 0
+    for i in range(12):
+        for j in range(i + 1, 12):
+            m1, m2 = index_to_manoeuvre[i], index_to_manoeuvre[j]
+            if m1[0] == m2[0]:
+                continue
+            checked += 1
+            foe_ij = foes_by_index[i][-1 - j] == "1"
+            foe_ji = foes_by_index[j][-1 - i] == "1"
+            assert foe_ij == foe_ji
+            expected_foe = frozenset({m1, m2}) not in COMPATIBLE_PAIRS
+            assert foe_ij == expected_foe, (
+                f"mismatch for {(m1, m2)}: sumo={foe_ij}, expected={expected_foe}"
+            )
+    assert checked == 54
+
+
+@pytest.mark.sumo
+@requires_sumo
+def test_sumo_runs_stage2_all_twelve_routes_without_warnings(tmp_path: Path) -> None:
+    """SUMO runs a Stage-2 scenario with one car on each of the 12 routes with zero warnings."""
+    net_path = build_network(tmp_path, NetworkConfig(two_way=True))
+    vehicles = [
+        Vehicle(f"{lane}_{movement}", lane, movement, float(idx * 2), 2.0)
+        for idx, (lane, movement) in enumerate(MANOEUVRE_ROUTE_IDS)
+    ]
+    rou_path = write_routes(vehicles, tmp_path / "crossing.rou.xml", two_way=True)
+    cfg_path = write_sumocfg(net_path, rou_path, tmp_path / "crossing.sumocfg")
+
+    sumo = _find_sumo()
+    assert sumo is not None
+    result = subprocess.run(
+        [str(sumo), "-c", str(cfg_path), "--no-step-log"],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     bad_warnings = [

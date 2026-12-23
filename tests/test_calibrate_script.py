@@ -268,6 +268,7 @@ def test_calibrate_main_mocked_pipeline_builds_runs_logs_and_saves(
         "road_length": 200.0,
         "max_speed": 13.89,
         "junction_type": "priority",
+        "two_way": False,
     }
     assert setup["vehicle_type"]["id"] == "car"
     assert setup["vehicle_type"]["length"] == 5.0
