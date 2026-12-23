@@ -2,8 +2,8 @@
 
 Written by the verifier for issue #31 (#constants-and-errors, #data-structures,
 #helper-functions; none of those tests needs SUMO or traci) and for issue #32 (#sumoenv:
-a mocked TraCI, plus ``@pytest.mark.sumo`` tests that need SUMO). Every expectation below
-comes from the spec.
+a mocked TraCI, plus ``@pytest.mark.sumo`` tests that need SUMO), then for issue #69
+(two-way roads). Every expectation below comes from the spec.
 """
 
 import dataclasses
@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 import aim.sumo_env as sumo_env
-from aim.model import STAGE1_LANES, Vehicle
+from aim.model import LANES, STAGE1_LANES, Vehicle
 from aim.sumo_env import (
     ARRIVAL_STEP,
     HOLD_DURATION,
@@ -38,6 +38,7 @@ from aim.sumo_env import (
     find_sumo,
 )
 from aim.sumo_network import (
+    EXIT_EDGES,
     INCOMING_EDGES,
     JUNCTION_ID,
     OUTGOING_EDGES,
@@ -786,6 +787,83 @@ def test_start_finds_traci_in_sumo_home_tools_or_raises_an_install_hint(
         assert sys.modules["traci"].started  # SUMO launched by the traci of $SUMO_HOME/tools
     finally:
         env.close()
+
+
+class TwoWayConnection(MockConnection):
+    """A ``MockConnection`` of a two-way network, one car per manoeuvre.
+
+    The car of ``(lane, movement)`` is called ``"<lane>_<movement>"``. Its manoeuvre has its
+    own speed limit inside ``J`` (``turn_speeds``) and the car its own ``decels``.
+    """
+
+    def __init__(self, frames: list[SimFrame]) -> None:
+        """Lanes of 195 m and 10 m/s; every turn speed and deceleration is different."""
+        super().__init__(frames, dict.fromkeys(LANES, 195.0), dict.fromkeys(LANES, 10.0))
+        self.turn_speeds = {pair: 3.0 + 0.5 * i for i, pair in enumerate(EXIT_EDGES)}
+        self.decels = {f"{lane}_{m}": 2.0 + 0.3 * i for i, (lane, m) in enumerate(EXIT_EDGES)}
+
+    def call(self, name: str, *args: object, **kwargs: object) -> object:
+        """Answer the three calls of a two-way run, and the speed of the lanes inside ``J``."""
+        arg = str(args[0]) if args else ""
+        if name == "lane.getLinks":
+            lane = LANE_OF_LANE_ID[arg]
+            exits = {m: edge for (label, m), edge in EXIT_EDGES.items() if label == lane}
+            return tuple(
+                (f"{edge}_0", True, True, True, f":{JUNCTION_ID}_{lane}{m}_0", "M", m[0], 9.0)
+                for m, edge in exits.items()
+            )
+        if name == "lane.getMaxSpeed" and arg.startswith(":"):
+            internal = {f":{JUNCTION_ID}_{lane}{m}_0": (lane, m) for lane, m in EXIT_EDGES}
+            return self.turn_speeds[internal[arg]]
+        if name == "vehicle.getRoute":
+            lane, _, movement = arg.partition("_")
+            return (INCOMING_EDGES[lane], EXIT_EDGES[(lane, movement)])
+        if name == "vehicle.getDecel":
+            return self.decels[arg]
+        return super().call(name, *args, **kwargs)
+
+
+def test_two_way_waiting_vehicles_give_the_optimizer_every_lane_and_movement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Risk: the optimizer gets wrong or missing cars although ``vehicle_records()`` is right.
+
+    The SUMO test of the ticket checks only the records. It still passes if
+    ``waiting_vehicles()`` calls every car ``"straight"``, or leaves out lanes ``R`` and ``D``
+    (they are then never held): the controller would release conflicting cars together. It
+    also uses one ``decel``, so a hardcoded 4.5 goes unnoticed. Here, for the 12 manoeuvres,
+    lane, movement and arrival time must follow the spec in ``waiting_vehicles()``, and the
+    car stays in ``junction_vehicles()`` until its rear bumper is on its own exit edge.
+    """
+    cars = {f"{lane}_{movement}": (lane, movement) for lane, movement in EXIT_EDGES}
+    positions = dict(zip(cars, (150.0, 149.5, 80.0) * len(LANES), strict=True))
+    exits = {veh: EXIT_EDGES[pair] for veh, pair in cars.items()}
+    halting = {"L": 0, "R": 1, "U": 2, "D": 3}
+    frames = [
+        SimFrame(1.0, {v: (INCOMING_EDGES[cars[v][0]], positions[v]) for v in cars}, halting),
+        SimFrame(2.0, {v: (f":{JUNCTION_ID}_{i}", 1.0) for i, v in enumerate(cars)}),
+        SimFrame(3.0, {v: (edge, 4.9) for v, edge in exits.items()}),
+        SimFrame(4.0, {v: (edge, 5.0) for v, edge in exits.items()}),
+    ]
+    conn = TwoWayConnection(frames)
+    arrivals: dict[str, float] = {}
+    for lane in LANES:
+        previous = -math.inf
+        for veh in [v for v in cars if cars[v][0] == lane]:  # front to back
+            lost = (10.0 - conn.turn_speeds[cars[veh]]) ** 2 / (2 * conn.decels[veh] * 10.0)
+            raw = 1.0 + (195.0 - positions[veh]) / 10.0 + lost
+            arrivals[veh] = previous = max(raw, previous + ARRIVAL_STEP)
+
+    with mock_env(monkeypatch, tmp_path, conn, two_way=True) as env:
+        assert env.step().queue_lengths == halting
+        waiting = {v.id: v for v in env.waiting_vehicles()}
+        assert {veh: (v.lane, v.movement) for veh, v in waiting.items()} == cars
+        assert {veh: v.arrival_time for veh, v in waiting.items()} == pytest.approx(arrivals)
+        inside = []
+        for _ in frames[1:]:
+            env.step()
+            inside.append(env.junction_vehicles())
+    assert inside == [sorted(cars), sorted(cars), []]
 
 
 def _sumo_installed() -> bool:
