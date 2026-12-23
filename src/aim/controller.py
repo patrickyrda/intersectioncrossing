@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from aim.brute_force import brute_force, count_codes
+from aim.compatibility import vehicles_conflict
 from aim.encoding import decode
 from aim.fcfs import fcfs
-from aim.fitness import OBJECTIVES, SWITCH_TIME, schedule
+from aim.fitness import OBJECTIVES, SWITCH_TIME, Passage, schedule
 from aim.ga import GAConfig, run_ga
-from aim.model import STAGE1_LANES, Vehicle, lane_queues
+from aim.model import Vehicle, lane_queues
 from aim.sumo_env import SumoEnv
 
 __all__ = [
@@ -190,24 +191,26 @@ class RunResult:
 def ready_vehicles(
     vehicles: list[Vehicle],
     now: float,
-    last_lane: str | None,
-    free_at: float | None,
+    passages: list[Passage],
     switch_time: float,
 ) -> list[Vehicle]:
     """Return copies of ``vehicles`` with ``arrival_time`` replaced by each car's ready time.
 
     The ready time is the earliest time a vehicle can enter the junction given the
-    current clock ``now`` and the last committed vehicle (``last_lane``, ``free_at``).
+    current clock ``now`` and every car of ``passages``, with the same rules as
+    ``schedule``: a car waits for the release of a car of its own lane, and for the
+    release plus ``switch_time`` of a conflicting car of another lane. A compatible car
+    does not delay it.
     Within each lane, ready times are kept strictly increasing in ``lane_queues`` order
     using ``TIE_STEP`` increments so lane order is preserved.
 
     Args:
         vehicles: Uncommitted vehicles with original arrival times; not modified.
         now: Current simulation time (s); finite and ``>= 0``.
-        last_lane: Lane of the last committed car, or ``None`` if no car has crossed yet.
-        free_at: Model release time (s) of the last committed car, or ``None`` (must be
-            set if and only if ``last_lane`` is set, and finite when set).
-        switch_time: Extra time (s) when switching lanes; finite and ``>= 0``.
+        passages: One ``Passage`` per car already released or that crossed recently, in
+            any order; each ``release_time`` must be finite.
+        switch_time: Extra time (s) after a conflicting car of another lane; finite and
+            ``>= 0``.
 
     Returns:
         Copies of ``vehicles`` in the input order with updated ``arrival_time``.
@@ -217,27 +220,22 @@ def ready_vehicles(
             share the same ``id``.
     """
     _validate_non_negative("now", now)
-    if (last_lane is None) != (free_at is None):
-        raise ValueError(
-            "last_lane and free_at must both be None or both be set, "
-            f"got last_lane={last_lane!r}, free_at={free_at!r}"
-        )
-    if last_lane is not None:
-        if not isinstance(last_lane, str) or last_lane not in STAGE1_LANES:
-            raise ValueError(f"last_lane must be None or one of {STAGE1_LANES}, got {last_lane!r}")
-        if not _is_real(free_at) or not math.isfinite(free_at):
-            raise ValueError(f"free_at must be finite, got {free_at!r}")
+    for passage in passages:
+        if not _is_real(passage.release_time) or not math.isfinite(passage.release_time):
+            raise ValueError(f"passages must have finite release times, got {passage!r}")
     _validate_non_negative("switch_time", switch_time)
 
     queues = lane_queues(vehicles)
     ready_times: dict[str, float] = {}
-    for lane, queue in queues.items():
+    for queue in queues.values():
         prev_ready: float | None = None
-        gap = 0.0 if lane == last_lane else float(switch_time)
         for vehicle in queue:
             ready = max(float(vehicle.arrival_time), float(now))
-            if free_at is not None:
-                ready = max(ready, float(free_at) + gap)
+            for passage in passages:
+                if passage.vehicle.lane == vehicle.lane:
+                    ready = max(ready, passage.release_time)
+                elif vehicles_conflict(passage.vehicle, vehicle):
+                    ready = max(ready, passage.release_time + switch_time)
             if prev_ready is not None and ready <= prev_ready:
                 ready = prev_ready + TIE_STEP
             ready_times[vehicle.id] = ready
@@ -318,30 +316,6 @@ def solve_snapshot(
     return code, solver, order, decision_time_s
 
 
-def _junction_state(
-    committed_order: list[Vehicle],
-    entries: dict[str, float | None],
-    planned_entry_times: dict[str, float],
-    last_crossed: tuple[str, float] | None,
-) -> tuple[str | None, float | None]:
-    """Return ``(last_lane, free_at)`` for the next replan from committed or crossed cars."""
-    if committed_order:
-        last_lane: str | None = None
-        free_at: float | None = None
-        for car in committed_order:
-            entry = entries.get(car.id)
-            if entry is None:
-                entry = planned_entry_times.get(car.id, car.arrival_time)
-            release = entry + car.crossing_time
-            if free_at is None or release >= free_at:
-                last_lane = car.lane
-                free_at = release
-        return last_lane, free_at
-    if last_crossed is not None:
-        return last_crossed
-    return None, None
-
-
 def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunResult:
     """Drive an already-started ``SumoEnv`` until done or ``config.max_steps`` steps.
 
@@ -370,7 +344,7 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
     known_ids: set[str] = set()
     planned_entry_times: dict[str, float] = {}
     decision_log: list[DecisionRecord] = []
-    last_crossed: tuple[str, float] | None = None
+    crossed: list[tuple[Passage, float]] = []
     steps_run = 0
     duration_s = 0.0
 
@@ -401,10 +375,19 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
             else:
                 entry = entries.get(car.id)
                 if entry is not None:
-                    release = entry + car.crossing_time
-                    if last_crossed is None or release >= last_crossed[1]:
-                        last_crossed = (car.lane, release)
+                    crossed.append((Passage(car, entry, entry + car.crossing_time), t))
         committed_order = still_committed
+        crossed = [
+            (p, left)
+            for p, left in crossed
+            if t < max(p.release_time + cfg.switch_time, left + cfg.switch_clearance_s)
+        ]
+        committed_ids = {c.id for c in committed_order}
+        for r in records:
+            if r.id in in_junction and r.id not in committed_ids:  # entered without release
+                committed_order.append(
+                    Vehicle(r.id, r.lane, r.movement, r.arrival_time, r.crossing_time)
+                )
         if active_lane is not None and not committed_order and not in_junction:
             last_cleared_lane = active_lane
             last_clear_time = t
@@ -429,15 +412,14 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
 
         # 6. Event-driven replan
         if any(v.id in newly_detected_ids for v in uncommitted):
-            last_lane, free_at = _junction_state(
-                committed_order, entries, planned_entry_times, last_crossed
-            )
+            passages = [p for p, _ in crossed]
+            for car in committed_order:
+                entry = entries.get(car.id)
+                if entry is None:
+                    entry = planned_entry_times.get(car.id, car.arrival_time)
+                passages.append(Passage(car, entry, entry + car.crossing_time))
             ready = ready_vehicles(
-                uncommitted,
-                now=t,
-                last_lane=last_lane,
-                free_at=free_at,
-                switch_time=cfg.switch_time,
+                uncommitted, now=t, passages=passages, switch_time=cfg.switch_time
             )
             code, solver, plan_order, decision_time_s = solve_snapshot(
                 uncommitted,

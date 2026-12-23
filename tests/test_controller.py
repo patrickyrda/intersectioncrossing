@@ -41,7 +41,8 @@ from aim.controller import (
     solve_snapshot,
 )
 from aim.encoding import decode
-from aim.fitness import SWITCH_TIME
+from aim.fcfs import fcfs
+from aim.fitness import SWITCH_TIME, Passage, schedule
 from aim.ga import GAConfig, GAResult, run_ga
 from aim.generator import generate_batch
 from aim.model import STAGE1_LANES, Vehicle, lane_queues
@@ -257,25 +258,31 @@ def test_controller_config_accepts_boundary_values() -> None:
 
 
 def test_ready_vehicles_mid_run_worked_example() -> None:
-    """AC3: mid-run worked example gives U1=22.0 and L2=21.0 in input order."""
+    """AC3, T35 AC1: mid-run worked examples (stages 1 and 2) in input order."""
     u1 = car("U1", 20.5)
     l2 = car("L2", 21.0)
     vehicles = [u1, l2]
+    passages = [Passage(car("L1", 19.0), 19.0, 21.0)]
 
-    ready = ready_vehicles(vehicles, now=20.0, last_lane="L", free_at=21.0, switch_time=1.0)
+    ready = ready_vehicles(vehicles, now=20.0, passages=passages, switch_time=1.0)
 
     assert [v.id for v in ready] == ["U1", "L2"]
     assert ready[0].arrival_time == pytest.approx(22.0)
     assert ready[1].arrival_time == pytest.approx(21.0)
     assert [v.crossing_time for v in ready] == [2.0, 2.0]
 
+    # Stage 2: R1 is compatible with L1, so it is not delayed; L2 turns left behind L1.
+    vehicles = [u1, car("R1", 20.2), dataclasses.replace(l2, movement="left")]
+    ready = ready_vehicles(vehicles, now=20.0, passages=passages, switch_time=1.0)
+    assert [v.arrival_time for v in ready] == pytest.approx([22.0, 20.2, 21.0])
+
 
 def test_ready_vehicles_preserves_strictly_increasing_future_arrivals() -> None:
-    """AC3: with free_at=None and arrivals >= now strictly increasing per lane, keep originals."""
+    """AC3: with passages=[] and arrivals >= now strictly increasing per lane, keep originals."""
     # Include a gap smaller than TIE_STEP (20.005 - 20.0 = 0.005 < 0.01): still strictly > prev.
     vehicles = [car("U1", 20.0), car("L1", 20.0), car("L2", 20.005), car("U2", 21.5)]
 
-    ready = ready_vehicles(vehicles, now=20.0, last_lane=None, free_at=None, switch_time=1.0)
+    ready = ready_vehicles(vehicles, now=20.0, passages=[], switch_time=1.0)
 
     assert ready == vehicles
 
@@ -287,7 +294,7 @@ def test_ready_vehicles_tie_rule_preserves_lane_order_l9_before_l10() -> None:
     l9 = car("L9", 15.0)
     vehicles = [l10, l9]
 
-    ready = ready_vehicles(vehicles, now=20.0, last_lane=None, free_at=None, switch_time=1.0)
+    ready = ready_vehicles(vehicles, now=20.0, passages=[], switch_time=1.0)
 
     assert [v.id for v in ready] == ["L10", "L9"]
     ready_by_id = {v.id: v.arrival_time for v in ready}
@@ -298,7 +305,7 @@ def test_ready_vehicles_tie_rule_preserves_lane_order_l9_before_l10() -> None:
 
 def test_ready_vehicles_invariants_on_random_inputs_and_empty() -> None:
     """AC3 & AC4: lower bounds, strict per-lane ordering, copies in input order, no mutation."""
-    assert ready_vehicles([], now=0.0, last_lane=None, free_at=None, switch_time=1.0) == []
+    assert ready_vehicles([], now=0.0, passages=[], switch_time=1.0) == []
 
     rng = random.Random(17)
     for _ in range(50):
@@ -316,11 +323,13 @@ def test_ready_vehicles_invariants_on_random_inputs_and_empty() -> None:
         switch_time = round(rng.uniform(0.0, 3.0), 2)
         if rng.random() < 0.5:
             last_lane, free_at = None, None
+            passages = []
         else:
             last_lane = rng.choice(STAGE1_LANES)
             free_at = round(rng.uniform(0.0, 25.0), 2)
+            passages = [Passage(car(f"{last_lane}0", 0.0), free_at - 2.0, free_at)]
 
-        ready = ready_vehicles(vehicles, now, last_lane, free_at, switch_time)
+        ready = ready_vehicles(vehicles, now, passages, switch_time)
 
         assert vehicles == snapshot
         assert [v.id for v in ready] == [v.id for v in vehicles]
@@ -350,16 +359,7 @@ def test_ready_vehicles_invariants_on_random_inputs_and_empty() -> None:
         ({"now": math.nan}, "now"),
         ({"now": math.inf}, "now"),
         ({"now": True}, "now"),
-        ({"last_lane": "L", "free_at": None}, "last_lane"),
-        ({"last_lane": "L", "free_at": None}, "free_at"),
-        ({"last_lane": None, "free_at": 10.0}, "last_lane"),
-        ({"last_lane": None, "free_at": 10.0}, "free_at"),
-        ({"last_lane": "R", "free_at": 10.0}, "last_lane"),
-        ({"last_lane": "D", "free_at": 10.0}, "last_lane"),
-        ({"last_lane": "L", "free_at": math.nan}, "free_at"),
-        ({"last_lane": "L", "free_at": math.inf}, "free_at"),
-        ({"last_lane": "L", "free_at": -math.inf}, "free_at"),
-        ({"last_lane": "L", "free_at": True}, "free_at"),
+        ({"passages": [Passage(car("U1", 8.0), 8.0, math.nan)]}, "passages"),
         ({"switch_time": -1.0}, "switch_time"),
         ({"switch_time": math.nan}, "switch_time"),
         ({"switch_time": math.inf}, "switch_time"),
@@ -372,8 +372,7 @@ def test_ready_vehicles_invalid_parameters_raise_naming_param(
     """AC4: invalid parameters to ready_vehicles raise ValueError naming the parameter."""
     base: dict[str, object] = {
         "now": 10.0,
-        "last_lane": None,
-        "free_at": None,
+        "passages": [],
         "switch_time": 1.0,
     }
     base.update(kwargs)
@@ -381,23 +380,20 @@ def test_ready_vehicles_invalid_parameters_raise_naming_param(
         ready_vehicles([car("L1", 5.0)], **base)  # type: ignore[arg-type]
 
 
-def test_ready_vehicles_checks_last_lane_against_stage1_lanes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """T25 AC1: no LANES in aim.controller; last_lane="U" is rejected if STAGE1_LANES is ("L",)."""
-    assert not hasattr(controller, "LANES")
-    monkeypatch.setattr(controller, "STAGE1_LANES", ("L",))
-    with pytest.raises(ValueError, match="last_lane"):
-        ready_vehicles([car("L1", 5.0)], now=10.0, last_lane="U", free_at=10.0, switch_time=1.0)
+def test_ready_copies_give_the_schedule_that_follows_the_passages() -> None:
+    """T35 AC2: planning 8 ready copies after 4 passages equals scheduling the 12 real cars."""
+    for seed in range(50):
+        batch = generate_batch(12, seed, two_way=True)
+        first_come = decode(fcfs(batch), batch)
+        held = first_come[4:]
+        code = "".join(random.Random(seed).sample([v.lane for v in held], k=8))
 
+        ready = ready_vehicles(held, now=0.0, passages=schedule(first_come[:4]), switch_time=1.0)
 
-@pytest.mark.parametrize("lane", STAGE1_LANES)
-def test_ready_vehicles_accepts_every_stage1_last_lane(lane: str) -> None:
-    """T25 AC2: each STAGE1_LANES label is a valid last_lane; its next car follows at free_at."""
-    ready = ready_vehicles(
-        [car(f"{lane}1", 5.0)], now=5.0, last_lane=lane, free_at=10.0, switch_time=1.0
-    )
-    assert [v.arrival_time for v in ready] == [10.0]
+        planned = schedule(decode(code, ready), switch_time=1.0)
+        real = schedule(first_come[:4] + decode(code, held), switch_time=1.0)[4:]
+        assert [p.vehicle.id for p in planned] == [p.vehicle.id for p in real]
+        assert [p.entry_time for p in planned] == pytest.approx([p.entry_time for p in real])
 
 
 # --- solve_snapshot ----------------------------------------------------------
@@ -475,7 +471,8 @@ def test_solve_snapshot_worked_example_and_determinism() -> None:
 def test_solve_snapshot_mid_run_worked_example() -> None:
     """AC6 & AC7: mid-run worked example gives LU for ga/hybrid (on ready) and UL for fcfs."""
     vehicles = [car("U1", 20.5), car("L2", 21.0)]
-    ready = ready_vehicles(vehicles, now=20.0, last_lane="L", free_at=21.0, switch_time=1.0)
+    passages = [Passage(car("L1", 19.0), 19.0, 21.0)]
+    ready = ready_vehicles(vehicles, now=20.0, passages=passages, switch_time=1.0)
     vehicles_snap = list(vehicles)
     ready_snap = list(ready)
 
@@ -500,7 +497,8 @@ def test_solve_snapshot_ga_overrides_config_fields_and_uses_ready(
 ) -> None:
     """AC6: GA runs on ready with objective, switch_time and seed + decision_index overridden."""
     vehicles = [car("U1", 20.5), car("L2", 21.0)]
-    ready = ready_vehicles(vehicles, now=20.0, last_lane="L", free_at=21.0, switch_time=1.5)
+    passages = [Passage(car("L1", 19.0), 19.0, 21.0)]
+    ready = ready_vehicles(vehicles, now=20.0, passages=passages, switch_time=1.5)
     base_ga = GAConfig(
         pop_size=12,
         generations=7,
@@ -567,7 +565,8 @@ def test_solve_snapshot_hybrid_switches_between_brute_force_and_ga(
         return brute_force(vehs, objective=objective, switch_time=switch_time, max_codes=max_codes)
 
     monkeypatch.setattr(controller, "brute_force", spy_bf)
-    ready = ready_vehicles(vehicles, now=10.0, last_lane="L", free_at=10.0, switch_time=1.0)
+    passages = [Passage(car("L0", 8.0), 8.0, 10.0)]
+    ready = ready_vehicles(vehicles, now=10.0, passages=passages, switch_time=1.0)
     cfg_bf = ControllerConfig(
         method="hybrid", objective="average_waiting_time", switch_time=1.0, hybrid_max_codes=3
     )
@@ -870,7 +869,7 @@ def test_run_controller_worked_example_ga_and_hybrid(method: str, expected_solve
 def test_run_controller_mid_run_replan_from_committed_car_in_junction(
     method: str, expected_code: str, expected_planned: dict[str, float]
 ) -> None:
-    """T18 AC2: mid-run replan uses committed car in J (last_lane='L', free_at=21.0)."""
+    """T18 AC2: mid-run replan uses the committed car in J (passages = [L1: 19.0 -> 21.0])."""
     # L1 detected at 15.0, released at 16.0, enters J at 19.0, still in J at 20.0 (exits at 21.5).
     cars = [
         FakeCar(car("L1", 19.0), detect_time=15.0, passing_time=2.5),
@@ -882,7 +881,7 @@ def test_run_controller_mid_run_replan_from_committed_car_in_junction(
 
     result = run_controller(env, cfg)  # type: ignore[arg-type]
 
-    # First replan at 15.0 (before any car crossed: state (None, None)), second at 20.0.
+    # First replan at 15.0 (before any car crossed: passages = []), second at 20.0.
     assert len(result.decision_log) == 2
     assert result.decision_log[0].time == pytest.approx(15.0)
     assert result.decision_log[0].code == "L"
@@ -905,8 +904,8 @@ def test_run_controller_mid_run_replan_from_committed_car_in_junction(
 
 
 def test_run_controller_mid_run_uses_last_crossed_and_ready_lead_time() -> None:
-    """T18 AC2: with no committed car, state comes from last_crossed; lead-time uses ready time."""
-    # L1 enters at 19.0, exits at 19.8 -> committed_order empty at 20.0, last_crossed=('L', 21.0).
+    """T18 AC2: with no committed car, passages come from crossed; lead-time uses ready time."""
+    # L1 enters at 19.0, exits at 19.8 -> committed_order empty at 20.0, crossed=[L1: 19.0 -> 21.0].
     # L2 arrives at 20.2 but ready time is 21.0; with lead=0.5 it waits until 20.5 (not 20.0).
     cars = [
         FakeCar(car("L1", 19.0), detect_time=15.0, passing_time=0.8),
