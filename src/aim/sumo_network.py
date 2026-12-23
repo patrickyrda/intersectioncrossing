@@ -13,21 +13,42 @@ from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 
-from aim.model import STAGE1_LANES, Vehicle
+from aim.model import LANES, MOVEMENTS, STAGE1_LANES, Vehicle
 
 logger = logging.getLogger(__name__)
 
 JUNCTION_ID: str = "J"
 """SUMO node ID of the center intersection."""
 
-INCOMING_EDGES: dict[str, str] = {"L": "L_in", "U": "U_in"}
-"""Incoming SUMO edge ID for each stage-1 lane label."""
+INCOMING_EDGES: dict[str, str] = {"L": "L_in", "R": "R_in", "U": "U_in", "D": "D_in"}
+"""Incoming SUMO edge ID for each lane label."""
 
-OUTGOING_EDGES: dict[str, str] = {"L": "L_out", "U": "U_out"}
-"""Outgoing SUMO edge ID for each stage-1 lane label."""
+OUTGOING_EDGES: dict[str, str] = {"L": "L_out", "R": "R_out", "U": "U_out", "D": "D_out"}
+"""Outgoing SUMO edge ID for each lane label."""
+
+EXIT_EDGES: dict[tuple[str, str], str] = {
+    ("L", "straight"): "L_out",
+    ("L", "left"): "D_out",
+    ("L", "right"): "U_out",
+    ("R", "straight"): "R_out",
+    ("R", "left"): "U_out",
+    ("R", "right"): "D_out",
+    ("U", "straight"): "U_out",
+    ("U", "left"): "L_out",
+    ("U", "right"): "R_out",
+    ("D", "straight"): "D_out",
+    ("D", "left"): "R_out",
+    ("D", "right"): "L_out",
+}
+"""Outgoing SUMO edge ID for each stage-2 ``(lane, movement)`` pair."""
 
 ROUTE_IDS: dict[str, str] = {"L": "route_L", "U": "route_U"}
 """SUMO route ID for each stage-1 lane label."""
+
+MANOEUVRE_ROUTE_IDS: dict[tuple[str, str], str] = {
+    (lane, movement): f"route_{lane}_{movement}" for lane in LANES for movement in MOVEMENTS
+}
+"""SUMO route ID for each stage-2 ``(lane, movement)`` pair."""
 
 JUNCTION_TYPES: tuple[str, ...] = ("priority", "right_before_left", "traffic_light")
 """Allowed SUMO node types for the center junction (``unregulated`` is disallowed)."""
@@ -89,6 +110,7 @@ class NetworkConfig:
     road_length: float = ROAD_LENGTH
     max_speed: float = MAX_SPEED
     junction_type: str = "priority"
+    two_way: bool = False
 
     def __post_init__(self) -> None:
         """Validate every field; raise ``ValueError`` naming the faulty field."""
@@ -98,6 +120,8 @@ class NetworkConfig:
             raise ValueError(
                 f"junction_type must be one of {JUNCTION_TYPES}, got {self.junction_type!r}"
             )
+        if not isinstance(self.two_way, bool):
+            raise ValueError(f"two_way must be a bool, got {self.two_way!r}")
 
 
 @dataclass(frozen=True)
@@ -218,12 +242,26 @@ def write_plain_xml(
         ET.SubElement(nodes_root, "node", id=node_id, x=x_coord, y=y_coord, type=node_type)
 
     edges_root = ET.Element("edges")
-    edge_specs = (
-        (INCOMING_EDGES["L"], "W", JUNCTION_ID),
-        (OUTGOING_EDGES["L"], JUNCTION_ID, "E"),
-        (INCOMING_EDGES["U"], "N", JUNCTION_ID),
-        (OUTGOING_EDGES["U"], JUNCTION_ID, "S"),
-    )
+    if cfg.two_way:
+        edge_specs: tuple[tuple[str, str, str], ...] = (
+            (INCOMING_EDGES["L"], "W", JUNCTION_ID),
+            (OUTGOING_EDGES["L"], JUNCTION_ID, "E"),
+            (INCOMING_EDGES["R"], "E", JUNCTION_ID),
+            (OUTGOING_EDGES["R"], JUNCTION_ID, "W"),
+            (INCOMING_EDGES["U"], "N", JUNCTION_ID),
+            (OUTGOING_EDGES["U"], JUNCTION_ID, "S"),
+            (INCOMING_EDGES["D"], "S", JUNCTION_ID),
+            (OUTGOING_EDGES["D"], JUNCTION_ID, "N"),
+        )
+        spread_type = "right"
+    else:
+        edge_specs = (
+            (INCOMING_EDGES["L"], "W", JUNCTION_ID),
+            (OUTGOING_EDGES["L"], JUNCTION_ID, "E"),
+            (INCOMING_EDGES["U"], "N", JUNCTION_ID),
+            (OUTGOING_EDGES["U"], JUNCTION_ID, "S"),
+        )
+        spread_type = "center"
     for edge_id, from_node, to_node in edge_specs:
         ET.SubElement(
             edges_root,
@@ -234,22 +272,36 @@ def write_plain_xml(
                 "to": to_node,
                 "numLanes": "1",
                 "speed": speed,
-                "spreadType": "center",
+                "spreadType": spread_type,
             },
         )
 
     connections_root = ET.Element("connections")
-    for lane in STAGE1_LANES:
-        ET.SubElement(
-            connections_root,
-            "connection",
-            {
-                "from": INCOMING_EDGES[lane],
-                "to": OUTGOING_EDGES[lane],
-                "fromLane": "0",
-                "toLane": "0",
-            },
-        )
+    if cfg.two_way:
+        for lane in LANES:
+            for movement in MOVEMENTS:
+                ET.SubElement(
+                    connections_root,
+                    "connection",
+                    {
+                        "from": INCOMING_EDGES[lane],
+                        "to": EXIT_EDGES[(lane, movement)],
+                        "fromLane": "0",
+                        "toLane": "0",
+                    },
+                )
+    else:
+        for lane in STAGE1_LANES:
+            ET.SubElement(
+                connections_root,
+                "connection",
+                {
+                    "from": INCOMING_EDGES[lane],
+                    "to": OUTGOING_EDGES[lane],
+                    "fromLane": "0",
+                    "toLane": "0",
+                },
+            )
 
     nodes_path = out_path / f"{prefix}.nod.xml"
     edges_path = out_path / f"{prefix}.edg.xml"
@@ -341,6 +393,7 @@ def write_routes(
     vehicles: list[Vehicle],
     path: str | Path,
     vtype: VehicleTypeConfig | None = None,
+    two_way: bool = False,
 ) -> Path:
     """Write a SUMO ``.rou.xml`` file from a list of ``Vehicle`` objects.
 
@@ -351,24 +404,49 @@ def write_routes(
         vehicles: Vehicles to emit (may be empty).
         path: Destination ``.rou.xml`` path (parent directories created if needed).
         vtype: Vehicle type configuration; defaults to ``VehicleTypeConfig()``.
+        two_way: If ``True``, emit the 12 stage-2 routes and accept all stage-2
+            ``(lane, movement)`` pairs; otherwise emit the 2 stage-1 routes.
 
     Returns:
         Destination ``Path`` written on disk.
 
     Raises:
-        ValueError: If any vehicle has a ``lane`` not in ``ROUTE_IDS`` or if
-            ``vehicles`` contains duplicate vehicle IDs.
+        ValueError: If ``two_way`` is not a ``bool``, if ``vehicles`` contains
+            duplicate vehicle IDs, or if any vehicle has an invalid ``lane`` or
+            ``movement`` for the selected stage.
     """
+    if not isinstance(two_way, bool):
+        raise ValueError(f"two_way must be a bool, got {two_way!r}")
+
     seen_ids: set[str] = set()
     for vehicle in vehicles:
-        if vehicle.lane not in ROUTE_IDS:
-            raise ValueError(
-                f"vehicle {vehicle.id!r} has unknown lane {vehicle.lane!r}; "
-                f"expected one of {tuple(ROUTE_IDS)}"
-            )
         if vehicle.id in seen_ids:
             raise ValueError(f"vehicles contains duplicate id {vehicle.id!r}")
         seen_ids.add(vehicle.id)
+
+    for vehicle in vehicles:
+        if two_way:
+            if vehicle.lane not in LANES:
+                raise ValueError(
+                    f"vehicle {vehicle.id!r} has unknown lane {vehicle.lane!r}; "
+                    f"expected one of {LANES}"
+                )
+            if (vehicle.lane, vehicle.movement) not in MANOEUVRE_ROUTE_IDS:
+                raise ValueError(
+                    f"vehicle {vehicle.id!r} has invalid movement {vehicle.movement!r} "
+                    f"for lane {vehicle.lane!r}; expected one of {MOVEMENTS}"
+                )
+        else:
+            if vehicle.lane not in STAGE1_LANES:
+                raise ValueError(
+                    f"vehicle {vehicle.id!r} has unknown lane {vehicle.lane!r}; "
+                    f"expected one of {STAGE1_LANES}"
+                )
+            if vehicle.movement != "straight":
+                raise ValueError(
+                    f"vehicle {vehicle.id!r} has unsupported movement {vehicle.movement!r} "
+                    "for stage 1; expected 'straight'"
+                )
 
     vt = VehicleTypeConfig() if vtype is None else vtype
     ordered = sorted(vehicles, key=lambda v: (v.arrival_time, v.id))
@@ -394,24 +472,41 @@ def write_routes(
         },
     )
 
-    for lane in STAGE1_LANES:
-        ET.SubElement(
-            routes_root,
-            "route",
-            {
-                "id": ROUTE_IDS[lane],
-                "edges": f"{INCOMING_EDGES[lane]} {OUTGOING_EDGES[lane]}",
-            },
-        )
+    if two_way:
+        for lane in LANES:
+            for movement in MOVEMENTS:
+                ET.SubElement(
+                    routes_root,
+                    "route",
+                    {
+                        "id": MANOEUVRE_ROUTE_IDS[(lane, movement)],
+                        "edges": f"{INCOMING_EDGES[lane]} {EXIT_EDGES[(lane, movement)]}",
+                    },
+                )
+    else:
+        for lane in STAGE1_LANES:
+            ET.SubElement(
+                routes_root,
+                "route",
+                {
+                    "id": ROUTE_IDS[lane],
+                    "edges": f"{INCOMING_EDGES[lane]} {OUTGOING_EDGES[lane]}",
+                },
+            )
 
     for vehicle in ordered:
+        route_id = (
+            MANOEUVRE_ROUTE_IDS[(vehicle.lane, vehicle.movement)]
+            if two_way
+            else ROUTE_IDS[vehicle.lane]
+        )
         ET.SubElement(
             routes_root,
             "vehicle",
             {
                 "id": vehicle.id,
                 "type": vt.id,
-                "route": ROUTE_IDS[vehicle.lane],
+                "route": route_id,
                 "depart": _format_number(vehicle.arrival_time),
                 "departLane": "0",
                 "departSpeed": "max",
