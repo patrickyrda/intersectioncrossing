@@ -5,6 +5,7 @@ import random
 
 import pytest
 
+from aim.compatibility import vehicles_conflict
 from aim.encoding import decode
 from aim.fitness import (
     OBJECTIVES,
@@ -15,7 +16,7 @@ from aim.fitness import (
     evaluate,
     schedule,
 )
-from aim.model import Vehicle
+from aim.model import LANES, MOVEMENTS, Vehicle
 
 
 def car(id: str, arrival: float, crossing: float = 2.0) -> Vehicle:
@@ -42,6 +43,49 @@ def random_batch(rng: random.Random) -> tuple[list[Vehicle], str]:
     code = list("".join(v.lane for v in cars))
     rng.shuffle(code)
     return cars, "".join(code)
+
+
+def random_stage2_order(rng: random.Random) -> list[Vehicle]:
+    """Build a random valid order of 1 to 8 cars, with any lanes and movements."""
+    cars = [
+        Vehicle(
+            f"{lane}{i}",
+            lane,
+            rng.choice(MOVEMENTS),
+            round(rng.uniform(0, 10), 2),
+            round(rng.uniform(0.5, 4), 2),
+        )
+        for i, lane in enumerate(rng.choices(LANES, k=rng.randint(1, 8)))
+    ]
+    code = [v.lane for v in cars]
+    rng.shuffle(code)
+    return decode("".join(code), cars)
+
+
+def all_pairs_schedule(order: list[Vehicle], switch_time: float) -> list[Passage]:
+    """Reference: the spec's rule, looping over every earlier passage."""
+    passages: list[Passage] = []
+    for v in order:
+        entry = v.arrival_time
+        for p in passages:
+            if p.vehicle.lane == v.lane:
+                entry = max(entry, p.release_time)
+            elif vehicles_conflict(p.vehicle, v):
+                entry = max(entry, p.release_time + switch_time)
+        passages.append(Passage(v, entry, entry + v.crossing_time))
+    return passages
+
+
+def sequential_schedule(order: list[Vehicle], switch_time: float) -> list[Passage]:
+    """Reference: the old Stage-1 rule, looking only at the previous passage."""
+    passages: list[Passage] = []
+    for v in order:
+        entry = v.arrival_time
+        if passages:
+            gap = switch_time if v.lane != passages[-1].vehicle.lane else 0.0
+            entry = max(entry, passages[-1].release_time + gap)
+        passages.append(Passage(v, entry, entry + v.crossing_time))
+    return passages
 
 
 def test_default_switch_time() -> None:
@@ -117,6 +161,73 @@ def test_schedule_properties_on_random_batches(seed: int) -> None:
     assert result[-1].release_time >= sum(v.crossing_time for v in order) - 1e-9
     larger = schedule(order, switch + 1.0)
     assert larger[-1].release_time >= result[-1].release_time - 1e-9
+
+
+EXAMPLE_1 = [L1, L2, U1]
+EXAMPLE_2 = [L1, car("U1", 0.2), car("R1", 0.5)]
+EXAMPLE_3 = [car("L1", 0.0, 4.0), car("R1", 0.0), Vehicle("D1", "D", "right", 0.0, 2.0)]
+
+
+@pytest.mark.parametrize(
+    ("cars", "code", "times", "clearing", "average"),
+    [
+        (EXAMPLE_1, "LUL", [(0.0, 2.0), (3.0, 5.0), (6.0, 8.0)], 8.0, 2.5),
+        (EXAMPLE_1, "LLU", [(0.0, 2.0), (2.0, 4.0), (5.0, 7.0)], 7.0, 5.5 / 3),
+        (EXAMPLE_1, "ULL", [(0.5, 2.5), (3.5, 5.5), (5.5, 7.5)], 7.5, 8.0 / 3),
+        (EXAMPLE_2, "LUR", [(0.0, 2.0), (3.0, 5.0), (6.0, 8.0)], 8.0, 8.3 / 3),
+        (EXAMPLE_2, "LRU", [(0.0, 2.0), (0.5, 2.5), (3.5, 5.5)], 5.5, 1.1),
+        (EXAMPLE_2, "ULR", [(0.2, 2.2), (3.2, 5.2), (3.2, 5.2)], 5.2, 5.9 / 3),
+        (EXAMPLE_3[:2], "LR", [(0.0, 4.0), (0.0, 2.0)], 4.0, 0.0),
+        (EXAMPLE_3, "LRD", [(0.0, 4.0), (0.0, 2.0), (5.0, 7.0)], 7.0, 5.0 / 3),
+    ],
+)
+def test_worked_examples(
+    cars: list[Vehicle],
+    code: str,
+    times: list[tuple[float, float]],
+    clearing: float,
+    average: float,
+) -> None:
+    """Spec examples 1 (Stage 1), 2 (parallel) and 3 (non-adjacent conflict, max release)."""
+    passages = schedule(decode(code, cars), 1.0)
+    for passage, expected in zip(passages, times, strict=True):
+        assert (passage.entry_time, passage.release_time) == pytest.approx(expected)
+    assert clearing_time(passages) == pytest.approx(clearing)
+    assert average_waiting_time(passages) == pytest.approx(average)
+
+
+def test_same_lane_is_checked_before_conflict() -> None:
+    """Two movements of one lane also conflict, but the next car pays no switch_time."""
+    order = [Vehicle("L1", "L", "straight", 0.0, 2.0), Vehicle("L2", "L", "left", 0.0, 2.0)]
+    assert schedule(order, 1.0)[1].entry_time == 2.0
+
+
+@pytest.mark.parametrize("seed", range(50))
+def test_stage2_random_batches(seed: int) -> None:
+    """Equals the all-pairs rule; safe for every pair; waits >= 0; monotone in switch_time."""
+    rng = random.Random(seed)
+    order = random_stage2_order(rng)
+    switch = rng.choice([0.0, 1.0, rng.uniform(0, 3)])
+    result = schedule(order, switch)
+    assert result == all_pairs_schedule(order, switch)
+    for p, q in itertools.combinations(result, 2):
+        if p.vehicle.lane == q.vehicle.lane:
+            assert q.entry_time >= p.release_time
+        elif vehicles_conflict(p.vehicle, q.vehicle):
+            assert q.entry_time >= p.release_time + switch
+    assert all(p.waiting_time >= 0 for p in result)
+    larger = schedule(order, switch + 1.0)
+    assert all(b.entry_time >= a.entry_time for a, b in zip(result, larger, strict=True))
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_stage1_random_batches_match_old_rule(seed: int) -> None:
+    """On Stage-1 batches, schedule gives exactly the old sequential passages."""
+    rng = random.Random(seed)
+    cars, code = random_batch(rng)
+    order = decode(code, cars)
+    for switch in (0.0, 1.0, rng.uniform(0, 3)):
+        assert schedule(order, switch) == sequential_schedule(order, switch)
 
 
 def test_objectives_constant() -> None:
