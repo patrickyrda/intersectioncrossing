@@ -177,4 +177,4 @@ two-way roads, with other cars and the values of the other file.
 - Batch snapshot collection and offline labelling for Seq2Seq:
   [snapshot_dataset.md](snapshot_dataset.md).
 - Seq2Seq training and checkpoint format: [seq2seq.md](seq2seq.md); offline and
-  SUMO evaluation: `seq2seq_eval.md`.
+  SUMO evaluation: [seq2seq_eval.md](seq2seq_eval.md).

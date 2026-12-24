@@ -238,9 +238,9 @@ Properties of `decode_greedy`:
   for `vehicles` (`decode(code, vehicles)` always succeeds), because at every
   step `t < N` at least one lane has `remaining[l] > 0` and each lane is chosen
   exactly `count(lane)` times.
-- With `constrained=False` (diagnostic mode for `seq2seq_eval.md`): always
+- With `constrained=False` (diagnostic mode for [seq2seq_eval.md](seq2seq_eval.md)): always
   returns a length-`N` string over `LANES`, which may violate lane counts and
-  lets `seq2seq_eval.md` measure raw validity rate.
+  lets [seq2seq_eval.md](seq2seq_eval.md) measure raw validity rate.
 - Deterministic for a given model checkpoint and input vehicles.
 
 ### `Seq2SeqPredictor`
@@ -251,7 +251,7 @@ interface `(ready: list[Vehicle], switch_time: float) -> str`:
 - `__call__(self, vehicles: list[Vehicle], switch_time: float) -> str` delegates
   to `decode_greedy(self.model, vehicles, self.scaler, switch_time, constrained=self.constrained, device=self.device)`.
 - Also exposes `predict_with_mode(vehicles: list[Vehicle], switch_time: float, *, constrained: bool) -> str`
-  for `seq2seq_eval.md`.
+  for [seq2seq_eval.md](seq2seq_eval.md).
 
 ## 5. Training and checkpoint persistence (lightweight MLOps)
 In `src/aim/seq2seq.py`:
@@ -536,7 +536,8 @@ With PyTorch (`tests/test_seq2seq.py`, `tests/test_train_seq2seq_script.py`):
 ## 12. Not in this spec
 - Offline test-set evaluation (exact match, constrained vs unconstrained valid
   code rate, fitness gap vs GA/brute force, inference latency distribution) and
-  SUMO comparison against FCFS/GA/hybrid/traffic lights: `seq2seq_eval.md`.
+  SUMO comparison against FCFS/GA/hybrid/traffic lights:
+  [seq2seq_eval.md](seq2seq_eval.md).
 - Beam search decoding or reinforcement learning fine-tuning: optional future
   extensions if greedy constrained decoding leaves a significant fitness gap.
 - Stage-3 multi-intersection Seq2Seq: later phase.

@@ -481,9 +481,9 @@ With SUMO installed (`@pytest.mark.sumo`):
 ## 12. Not in this spec
 - Train/validation/test grouped split, feature encoding, neural architecture,
   training loop, constrained decoding, and live `"seq2seq"` controller method:
-  `seq2seq.md`.
+  [seq2seq.md](seq2seq.md).
 - Offline & SUMO evaluation of Seq2Seq (exact match, valid-code rate, gap vs
-  GA/optimal, inference latency, SUMO KPIs): `seq2seq_eval.md`.
+  GA/optimal, inference latency, SUMO KPIs): [seq2seq_eval.md](seq2seq_eval.md).
 - Large-scale final benchmark runs and statistical tests for the report:
   `experiments.md`.
 - Stage-2 synthetic `src/aim/dataset.py` update (ticket 2 of
