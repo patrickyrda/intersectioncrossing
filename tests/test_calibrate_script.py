@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from aim.calibration import CALIBRATION_PATH, MIN_SAMPLES, load_calibration
+from aim.calibration import MIN_SAMPLES, load_calibration
 from aim.controller import ControllerConfig, RunResult, VehicleLogRow
 from aim.model import Vehicle
 from aim.sumo_env import STOP_MARGIN, SumoEnvConfig, find_sumo
@@ -108,7 +108,8 @@ def test_calibrate_cli_defaults_and_custom_args() -> None:
         "arrival_rates": [0.1, 0.2],
         "seeds": [0, 1, 2, 3, 4],
         "n_cars": 60,
-        "out": CALIBRATION_PATH,
+        "two_way": False,
+        "out": None,
         "min_samples": MIN_SAMPLES,
     }
 
@@ -132,6 +133,7 @@ def test_calibrate_cli_defaults_and_custom_args() -> None:
         "arrival_rates": [0.15, 0.3],
         "seeds": [7, 8],
         "n_cars": 25,
+        "two_way": False,
         "out": Path("tmp/cal.json"),
         "min_samples": 5,
     }
@@ -162,13 +164,17 @@ def test_calibrate_main_mocked_pipeline_builds_runs_logs_and_saves(
         build_calls.append((Path(out_dir), config))
         return Path(out_dir) / "crossing.net.xml"
 
-    def fake_generate_batch(n_cars: int, seed: int, arrival_rate: float) -> list[Vehicle]:
+    def fake_generate_batch(
+        n_cars: int, seed: int, arrival_rate: float, two_way: bool = False
+    ) -> list[Vehicle]:
         gen_calls.append((n_cars, seed, arrival_rate))
         return [
             Vehicle(id="L1", lane="L", movement="straight", arrival_time=1.0, crossing_time=2.0)
         ]
 
-    def fake_write_routes(vehicles: list[Vehicle], path: Path, vtype: VehicleTypeConfig) -> Path:
+    def fake_write_routes(
+        vehicles: list[Vehicle], path: Path, vtype: VehicleTypeConfig, two_way: bool = False
+    ) -> Path:
         route_calls.append((vehicles, Path(path), vtype))
         return Path(path)
 
@@ -325,11 +331,11 @@ def test_calibrate_main_raises_runtime_error_and_does_not_write_on_bad_run(
     monkeypatch.setattr(
         script,
         "generate_batch",
-        lambda n, s, r: [
+        lambda n, s, r, two_way: [
             Vehicle(id="L1", lane="L", movement="straight", arrival_time=1.0, crossing_time=2.0)
         ],
     )
-    monkeypatch.setattr(script, "write_routes", lambda v, p, vt: Path(p))
+    monkeypatch.setattr(script, "write_routes", lambda v, p, vt, two_way: Path(p))
     monkeypatch.setattr(script, "write_sumocfg", lambda n, r, p, sc: Path(p))
     monkeypatch.setattr(script, "SumoEnv", FakeSumoEnv)
     monkeypatch.setattr(script, "run_controller", fake_run_controller)
@@ -414,3 +420,23 @@ def test_calibrate_main_runs_real_sumo_and_writes_loadable_calibration(
     assert isinstance(data["setup"], dict)
     assert data["setup"]["method"] == "fcfs"
     assert (tmp_path / "sumo_output" / "calibration" / "calib-r0.2-s0" / "vehicles.csv").is_file()
+
+
+@pytest.mark.sumo
+@requires_sumo
+def test_calibrate_main_two_way_writes_the_two_way_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """T38 AC2: --two-way without --out writes results/calibration_two_way.json and its logs."""
+    script = _load_calibrate_script()
+    monkeypatch.chdir(tmp_path)
+
+    argv = "--two-way --arrival-rates 0.2 --seeds 0 --n-cars 20 --min-samples 1".split()
+    assert script.main(argv) == 0
+
+    data = load_calibration("results/calibration_two_way.json")
+    assert data["crossing_time"] > 0.0
+    assert data["setup"]["network"]["two_way"] is True
+    logs = Path("sumo_output/calibration/two_way-calib-r0.2-s0")
+    assert "left" in (logs / "vehicles.csv").read_text(encoding="utf-8")  # cars can turn

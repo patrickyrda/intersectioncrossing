@@ -1,12 +1,14 @@
 """Run FCFS SUMO simulations to calibrate ``crossing_time`` and ``switch_time``.
 
-See ``specs/calibration.md#calibration-script``. Builds stage-1 scenarios under
-``sumo/calibration/``, runs the V2I controller in FCFS mode through ``SumoEnv``,
-saves raw run logs under ``sumo_output/calibration/``, computes the medians via
-``aim.calibration`` and writes ``results/calibration.json`` (or ``--out``).
+See ``specs/calibration.md#calibration-script``. Builds one-way scenarios (two-way with
+``--two-way``) under ``sumo/calibration/``, runs the V2I controller in FCFS mode through
+``SumoEnv``, saves raw run logs under ``sumo_output/calibration/``, computes the medians
+via ``aim.calibration`` and writes them to ``--out`` (default: ``results/calibration.json``,
+or ``results/calibration_two_way.json`` with ``--two-way``).
 
 Usage, from the repo root with the virtual environment active:
     python scripts/calibrate.py
+    python scripts/calibrate.py --two-way
     python scripts/calibrate.py --arrival-rates 0.2 --seeds 0 --n-cars 20 --min-samples 1
 """
 
@@ -20,6 +22,7 @@ from typing import Any
 
 from aim.calibration import (
     CALIBRATION_PATH,
+    CALIBRATION_TWO_WAY_PATH,
     MIN_SAMPLES,
     compute_calibration,
     save_calibration,
@@ -78,10 +81,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="number of cars per run (default: 60)",
     )
     parser.add_argument(
+        "--two-way",
+        action="store_true",
+        help="two-way roads: 4 lanes, cars can turn (default: one-way roads)",
+    )
+    parser.add_argument(
         "--out",
         type=Path,
-        default=CALIBRATION_PATH,
-        help="output JSON path (default: results/calibration.json)",
+        default=None,
+        help="output JSON path (default: results/calibration.json, or "
+        "results/calibration_two_way.json with --two-way)",
     )
     parser.add_argument(
         "--min-samples",
@@ -118,24 +127,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run calibration simulations, write the calibration JSON and print a summary."""
     args = build_parser().parse_args(argv)
 
-    net_config = NetworkConfig()
+    net_config = NetworkConfig(two_way=args.two_way)
     vtype = VehicleTypeConfig()
     sim_config = SimConfig()
+    prefix = "two_way-" if args.two_way else ""
 
     all_logs: list[list[VehicleLogRow]] = []
 
     for rate in args.arrival_rates:
         for seed in args.seeds:
-            scenario_dir = SCENARIO_ROOT / f"r{rate}-s{seed}"
+            scenario_dir = SCENARIO_ROOT / f"{prefix}r{rate}-s{seed}"
             net_path = build_network(scenario_dir, net_config)
-            vehicles = generate_batch(args.n_cars, seed, rate)
-            rou_path = write_routes(vehicles, scenario_dir / "crossing.rou.xml", vtype)
+            vehicles = generate_batch(args.n_cars, seed, rate, two_way=args.two_way)
+            rou_path = write_routes(
+                vehicles, scenario_dir / "crossing.rou.xml", vtype, two_way=args.two_way
+            )
             cfg_path = write_sumocfg(
                 net_path, rou_path, scenario_dir / "crossing.sumocfg", sim_config
             )
 
-            run_id = f"calib-r{rate}-s{seed}"
-            env_config = SumoEnvConfig(sumocfg=cfg_path, seed=seed)
+            run_id = f"{prefix}calib-r{rate}-s{seed}"
+            env_config = SumoEnvConfig(sumocfg=cfg_path, seed=seed, two_way=args.two_way)
             controller_config = ControllerConfig(
                 method="fcfs",
                 seed=seed,
@@ -166,7 +178,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         seeds=args.seeds,
         n_cars=args.n_cars,
     )
-    out_path = save_calibration(values, args.out)
+    default_path = CALIBRATION_TWO_WAY_PATH if args.two_way else CALIBRATION_PATH
+    out_path = save_calibration(values, args.out or default_path)
     print(
         f"crossing_time = {values['crossing_time']:.4f} s "
         f"(n={values['n_crossing_samples']}), "

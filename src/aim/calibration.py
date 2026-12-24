@@ -9,10 +9,10 @@ import json
 import math
 import numbers
 import statistics
-from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
+from aim.compatibility import vehicles_conflict
 from aim.controller import VehicleLogRow
 
 __all__ = [
@@ -26,13 +26,13 @@ __all__ = [
 ]
 
 CALIBRATION_PATH: Path = Path("results/calibration.json")
-"""Default location of the single calibrated-parameters file."""
+"""Location of the calibrated-parameters file of the one-way roads (the default)."""
 
 CALIBRATION_TWO_WAY_PATH: Path = Path("results/calibration_two_way.json")
 """Location of the calibrated-parameters file of the two-way roads."""
 
 MIN_WAITING_TIME: float = 0.3
-"""Minimum follower waiting time (s) for a consecutive entry pair to be sampled."""
+"""Minimum follower waiting time (s) for a (front car, follower) pair to be sampled."""
 
 MIN_SAMPLES: int = 30
 """Default minimum number of samples required for both same-lane and switch gaps."""
@@ -57,10 +57,11 @@ def compute_calibration(
 
     Each inner list in ``logs`` represents one simulation run; vehicles from different
     runs are never paired. Within each run, rows with ``entry_time is None`` are ignored
-    and the remaining rows are sorted by ``(entry_time, id)``. A consecutive pair
-    ``(a, b)`` contributes ``b.entry_time - a.entry_time`` only when the follower waited
-    strictly longer than ``min_waiting_time`` (``b.entry_time - b.arrival_time >
-    min_waiting_time``).
+    and the remaining rows are sorted by ``(entry_time, id)``. Each car ``b`` is paired
+    with its front car ``a``: the last car that entered before it and conflicts with it
+    (``vehicles_conflict``). The pair contributes ``b.entry_time - a.entry_time`` only when
+    the follower waited strictly longer than ``min_waiting_time`` (``b.entry_time -
+    b.arrival_time > min_waiting_time``).
 
     Args:
         logs: One list of ``VehicleLogRow`` objects per run; never modified.
@@ -93,8 +94,10 @@ def compute_calibration(
             ((row.entry_time, row.id, row) for row in run if row.entry_time is not None),
             key=lambda item: (item[0], item[1]),
         )
-        for (prev_entry, _, prev_row), (curr_entry, _, curr_row) in pairwise(entered):
-            if curr_entry - curr_row.arrival_time > min_waiting_time:
+        for i, (curr_entry, _, curr_row) in enumerate(entered):
+            conflicting = [item for item in entered[:i] if vehicles_conflict(item[2], curr_row)]
+            if conflicting and curr_entry - curr_row.arrival_time > min_waiting_time:
+                prev_entry, _, prev_row = conflicting[-1]  # the front car
                 gap = float(curr_entry - prev_entry)
                 if prev_row.lane == curr_row.lane:
                     same_lane_gaps.append(gap)
