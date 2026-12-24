@@ -143,7 +143,8 @@ class RecordingEnv(SumoEnv):
                 continue
             rows[v.id] = {
                 "ready": v.arrival_time,
-                "on_time": t + controller._TIME_TOL >= v.arrival_time - controller.RELEASE_LEAD_TIME,
+                "on_time": t + controller._TIME_TOL
+                >= v.arrival_time - controller.RELEASE_LEAD_TIME,
                 "held_ahead": [(w.id, vehicles_conflict(w, v)) for w in waiting_ahead],
                 "committed": [
                     (c.id, vehicles_conflict(c, v)) for c in committed if c.lane != v.lane

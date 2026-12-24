@@ -75,7 +75,9 @@ cars = [
 
 print("=== 1. Input: five cars ===")
 for v in cars:
-    print(f"{v.id}: lane={v.lane} movement={v.movement} arrival={v.arrival_time} crossing={v.crossing_time}")
+    print(
+        f"{v.id}: lane={v.lane} movement={v.movement} arrival={v.arrival_time} crossing={v.crossing_time}"
+    )
 
 print()
 print("=== 2. Manoeuvres built from each car (v.lane, v.movement) ===")
@@ -88,7 +90,9 @@ print(f"len(COMPATIBLE_PAIRS) = {len(COMPATIBLE_PAIRS)}")
 
 print()
 print("=== 4. Every pair of the five cars ===")
-print(f"{'pair':<8}{'manoeuvres':<44}{'in table':<10}{'vehicles_compatible':<22}{'vehicles_conflict'}")
+print(
+    f"{'pair':<8}{'manoeuvres':<44}{'in table':<10}{'vehicles_compatible':<22}{'vehicles_conflict'}"
+)
 for i in range(len(cars)):
     for j in range(i + 1, len(cars)):
         a, b = cars[i], cars[j]
