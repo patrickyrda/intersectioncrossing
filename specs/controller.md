@@ -53,10 +53,13 @@ naming the field (in `__post_init__`):
 | `max_steps` | `int` | `MAX_STEPS` (`100_000`) | hard limit on simulation steps | `>= 1` |
 | `run_id` | `str \| None` | `None` | identifier written into every log; `None` resolves to `f"{method}-s{seed}"` | `None`, or non-empty `str` with no `/` or `\` |
 | `arrival_rate` | `float \| None` | `None` | demand metadata (veh/s/lane) copied into the run log | `None`, or finite and `> 0` |
+| `record_snapshots` | `bool` | `False` | record one `SnapshotRecord` per replan at step 6 ([snapshot_dataset.md](snapshot_dataset.md)); never alters decisions, release timing or RNG state | `bool` |
+| `two_way` | `bool \| None` | `None` | network-mode metadata copied into `RunResult` and `run.json` (never alters controller logic) | `None` or `bool` |
 
 ## Result and log records
-All three are frozen dataclasses in `src/aim/controller.py`, matching the raw
-log schema of [kpis.md](kpis.md#raw-data-sumo-must-log):
+All four are frozen dataclasses in `src/aim/controller.py`, matching the raw
+log schema of [kpis.md](kpis.md#raw-data-sumo-must-log) and
+[snapshot_dataset.md](snapshot_dataset.md):
 
 ### `DecisionRecord`
 | Field | Type | Meaning |
@@ -67,6 +70,20 @@ log schema of [kpis.md](kpis.md#raw-data-sumo-must-log):
 | `solver` | `str` | algorithm that made this decision, in `SOLVERS`; equal to the run's `method` except in `"hybrid"` runs (`"brute_force"` or `"ga"`) |
 | `code` | `str` | passing-order code returned by the solver |
 | `decision_time_s` | `float` | wall-clock duration of the optimizer call (s) |
+
+### `SnapshotRecord`
+| Field | Type | Meaning |
+|---|---|---|
+| `run_id` | `str` | links the snapshot to the run and decision logs |
+| `decision_index` | `int` | 0-based replan index within the run (`len(decision_log)` before append) |
+| `time` | `float` | simulation time of the replan (s) |
+| `switch_time` | `float` | `config.switch_time` used for `ready_vehicles` and the solver (s) |
+| `objective` | `str` | `config.objective` used by the live solver |
+| `uncommitted` | `tuple[Vehicle, ...]` | uncommitted vehicles with their original frozen `arrival_time`s |
+| `ready` | `tuple[Vehicle, ...]` | exact output of `ready_vehicles(uncommitted, ...)` passed to the solver |
+| `solver` | `str` | live solver that ran, in `SOLVERS` |
+| `code` | `str` | passing-order code returned by the live solver |
+| `decision_time_s` | `float` | wall-clock duration of the live solver call (s) |
 
 ### `VehicleLogRow`
 | Field | Type | Meaning |
@@ -100,6 +117,8 @@ log schema of [kpis.md](kpis.md#raw-data-sumo-must-log):
 | `vehicle_log` | `list[VehicleLogRow]` | one row per vehicle, sorted by `(arrival_time, id)` |
 | `queue_log` | `list[tuple[float, str, int]]` | `(time, lane, queue_length)` samples from `env.queue_records()` |
 | `decision_log` | `list[DecisionRecord]` | one row per optimizer call, in chronological order |
+| `two_way` | `bool \| None` | network-mode metadata from `ControllerConfig` (default `None`) |
+| `snapshot_log` | `list[SnapshotRecord]` | one record per replan when `record_snapshots=True`, else `[]` (default empty list via `field(default_factory=list)`) |
 
 ## Ready times
 In `src/aim/controller.py`:
@@ -230,7 +249,7 @@ Initialize `run_id = config.run_id or f"{config.method}-s{config.seed}"`,
 with the simulation time `t` at which its rear bumper cleared `J`),
 `plan_order: list[Vehicle] = []`, `known_ids: set[str] = set()`,
 `planned_entry_times: dict[str, float] = {}`, `decision_log: list[DecisionRecord] = []`,
-`steps_run = 0`, `duration_s = 0.0`.
+`snapshot_log: list[SnapshotRecord] = []`, `steps_run = 0`, `duration_s = 0.0`.
 
 While `not env.is_done()` and `steps_run < config.max_steps`:
 1. **Advance:** `step_info = env.step()`, `t = step_info.time`,
@@ -268,6 +287,9 @@ While `not env.is_done()` and `steps_run < config.max_steps`:
    - call `code, solver, plan_order, decision_time_s = solve_snapshot(uncommitted, config, decision_index=len(decision_log), ready=ready)`
      (`plan_order` is made of ready copies);
    - append `DecisionRecord(run_id=run_id, time=t, n_cars=len(uncommitted), solver=solver, code=code, decision_time_s=decision_time_s)`;
+   - if `config.record_snapshots` is `True`, append
+     `SnapshotRecord(run_id=run_id, decision_index=len(decision_log) - 1, time=t, switch_time=config.switch_time, objective=config.objective, uncommitted=tuple(uncommitted), ready=tuple(ready), solver=solver, code=code, decision_time_s=decision_time_s)`
+     to `snapshot_log`;
    - for each `p` in `schedule(plan_order, switch_time=config.switch_time)`, update
      `planned_entry_times[p.vehicle.id] = p.entry_time` (the ready times already
      account for the committed cars, so they are not scheduled again).
@@ -315,14 +337,17 @@ using only the Python standard library (`csv`, `json`):
 | `"vehicles"` | `<run_dir>/vehicles.csv` | `run_id,id,lane,movement,arrival_time,crossing_time,planned_entry_time,entry_time,exit_time` |
 | `"queues"` | `<run_dir>/queues.csv` | `run_id,time,lane,queue_length` |
 | `"decisions"` | `<run_dir>/decisions.csv` | `run_id,time,n_cars,solver,code,decision_time_s` |
-| `"run"` | `<run_dir>/run.json` | JSON object with `run_id`, `method`, `seed`, `arrival_rate`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, `objective`, `switch_time`, `crossing_time`, `ga_config` |
+| `"run"` | `<run_dir>/run.json` | JSON object with `run_id`, `method`, `seed`, `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, `objective`, `switch_time`, `crossing_time`, `ga_config` |
+| `"snapshots"` *(optional)* | `<run_dir>/snapshots.jsonl` | written **only** when `result.snapshot_log` is non-empty: one JSON object per `SnapshotRecord` ([snapshot_dataset.md](snapshot_dataset.md#1-raw-snapshots-recorded-during-sumo-runs)) |
 
 Rules:
 - Missing optional floats (`None`) are written as empty cells `""` in CSV (read
   back as `NaN` by pandas) and `null` in `run.json`.
 - Overwrites existing files in `run_dir` so re-running the same `run_id` never
   appends duplicate rows.
-- Returns `{"vehicles": ..., "queues": ..., "decisions": ..., "run": ...}`.
+- Returns `{"vehicles": ..., "queues": ..., "decisions": ..., "run": ...}`, plus
+  `"snapshots": ...` if and only if `result.snapshot_log` is non-empty (when
+  empty, `snapshots.jsonl` is not created).
 
 ## Worked example (Stage 1)
 Three cars (`crossing_time = 2.0` s) spawn early on a 200 m network with
@@ -425,7 +450,10 @@ Without SUMO installed (pure tests and a fake `SumoEnv`):
   `"fcfs"` picks `"UL"`.
 - `save_run_logs` writes all 4 files with the exact column names of
   [kpis.md](kpis.md#raw-data-sumo-must-log) and overwrites cleanly on repeat
-  calls.
+  calls; when `record_snapshots=True`, `run_controller` produces identical
+  `vehicle_log`, `queue_log` and `decision_log`, populates `snapshot_log` with
+  one `SnapshotRecord` per decision, and `save_run_logs` also writes
+  `snapshots.jsonl`.
 
 With SUMO installed (`@pytest.mark.sumo`):
 - Running `run_controller` with `method="fcfs"`, `method="ga"` and
@@ -481,3 +509,5 @@ The Stage-1 module already exists. For Stage 2, in this order:
   [run.md](run.md).
 - Pure brute force as a live method: brute force is used only inside
   `"hybrid"`, and offline as the reference optimum ([dataset.md](dataset.md)).
+- Offline filtering, normalization and labelling of recorded snapshots for
+  Seq2Seq training: [snapshot_dataset.md](snapshot_dataset.md).
