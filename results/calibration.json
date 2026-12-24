@@ -1,0 +1,42 @@
+{
+  "crossing_time": 1.5999999999999943,
+  "switch_time": 0.9000000000000057,
+  "n_crossing_samples": 150,
+  "n_switch_samples": 167,
+  "setup": {
+    "network": {
+      "road_length": 200.0,
+      "max_speed": 13.89,
+      "junction_type": "priority",
+      "two_way": false
+    },
+    "vehicle_type": {
+      "id": "car",
+      "length": 5.0,
+      "min_gap": 2.5,
+      "accel": 2.6,
+      "decel": 4.5,
+      "max_speed": 13.89,
+      "sigma": 0.0,
+      "speed_dev": 0.0,
+      "tau": 1.0,
+      "v_class": "passenger"
+    },
+    "step_length": 0.1,
+    "stop_margin": 1.0,
+    "method": "fcfs",
+    "arrival_rates": [
+      0.1,
+      0.2
+    ],
+    "seeds": [
+      0,
+      1,
+      2,
+      3,
+      4
+    ],
+    "n_cars": 60,
+    "date": "2026-12-24"
+  }
+}
