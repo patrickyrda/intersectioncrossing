@@ -125,4 +125,5 @@ collide in the intersection.
 - Which runs, seeds, rates and statistical tests (t-test, ANOVA), and the search
   for the maximum throughput: `experiments.md`.
 - How SUMO measures and writes the logs: `sumo_env.md`, `controller.md`.
-- Seq2Seq metrics (invalid codes, inference time): `seq2seq_eval.md`.
+- Seq2Seq metrics (invalid codes, inference time):
+  [seq2seq_eval.md](seq2seq_eval.md).

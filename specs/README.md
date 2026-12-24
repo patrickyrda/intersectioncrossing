@@ -22,6 +22,7 @@ e.g. `specs/encoding.md#decode`.
 | [compatibility.md](compatibility.md) | Stage-2 manoeuvre compatibility: which `(lane, movement)` pairs can share the intersection simultaneously (`COMPATIBLE_PAIRS`, `vehicles_compatible`, `vehicles_conflict`) | ready |
 | [snapshot_dataset.md](snapshot_dataset.md) | Live SUMO snapshot recording (`snapshots.jsonl`), relative-time normalization, filtering/deduplication, offline brute-force/GA labelling, and lightweight collection script (`data/<name>.jsonl`) for Seq2Seq | ready |
 | [seq2seq.md](seq2seq.md) | Lightweight CPU Seq2Seq model (BiGRU + Luong attention, PyTorch): 12-dim feature encoding, pure-Python grouped split, constrained/free greedy decoding, `models/<name>/` checkpoints, training CLI, and live `"seq2seq"` controller/runner integration | ready |
+| [seq2seq_eval.md](seq2seq_eval.md) | Offline test-split evaluation (constrained vs free validity, exact match, fitness gap, speedup vs GA), live SUMO evaluation vs baselines on unseen seeds, and lightweight end-to-end MLOps pipeline (`scripts/run_seq2seq_pipeline.py`) | ready |
 
 ## Roadmap
 The big steps, in order, and their specs. A ticket is created only once its
@@ -34,7 +35,7 @@ spec is written.
 | Test and analyse stage 1 in SUMO | Run FCFS, GA, hybrid and the traffic lights, check the program behaves and look at the data before scaling up (time-boxed): model vs SUMO, option 2, keep hybrid or not, snapshot recording, which stage next | none (analysis notebooks); decisions go into the specs they change |
 | Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `model` (updated), `compatibility` (written), `fitness` (updated), `ga` (updated), `brute_force` (updated), `sumo_network` (updated), `dataset` (updated), `sumo_env` (updated), `controller` (updated), `run` (updated), `baseline_lights` (updated), `calibration` (updated) |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
-| Seq2Seq | A model that learns the GA's passing order from labelled live SUMO snapshots, then runs as a controller method. Needs the SUMO controller. | `snapshot_dataset` (written), `seq2seq` (written), `controller` (updated), `run` (updated), `kpis` (updated), `dataset` (updated), `seq2seq_eval` |
+| Seq2Seq | A model that learns the GA's passing order from labelled live SUMO snapshots, then runs as a controller method. Needs the SUMO controller. | `snapshot_dataset` (written), `seq2seq` (written), `seq2seq_eval` (written), `controller` (updated), `run` (updated), `kpis` (updated), `dataset` (updated) |
 | Experiments | The final runs, statistics and comparisons for the report | `experiments` |
 
 ## Writing a new spec
