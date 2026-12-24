@@ -1,4 +1,6 @@
-# Development tools: tests and linting.
+# Development tools: tests, linting and the notebooks of analysis/.
 -r requirements.txt
 pytest
 ruff
+matplotlib
+jupyter

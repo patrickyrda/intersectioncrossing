@@ -16,7 +16,7 @@ e.g. `specs/encoding.md#decode`.
 | [sumo_network.md](sumo_network.md) | Stage-1 one-way (`two_way=False`) and stage-2 two-way (`two_way=True`, 8 edges, 12 routes, `spreadType="right"`) SUMO network, route and config files, built by a script | ready |
 | [sumo_env.md](sumo_env.md) | TraCI wrapper: start/stop SUMO, read approaching cars as `Vehicle`s (with their movement when `two_way=True`), hold/release/speed control, raw KPI observations | ready |
 | [controller.md](controller.md) | V2I control loop: runs FCFS, GA or hybrid (brute force on small snapshots, GA otherwise) on snapshots, releases the cars that conflict with nobody ahead of them, writes raw KPI logs to `sumo_output/` | ready |
-| [calibration.md](calibration.md) | Measures `crossing_time` and `switch_time` in SUMO; the single file `results/calibration.json` the scripts read | ready |
+| [calibration.md](calibration.md) | Measures `crossing_time` and `switch_time` in SUMO; the two files the scripts read, `results/calibration.json` (one-way) and `results/calibration_two_way.json` (two-way) | ready |
 | [baseline_lights.md](baseline_lights.md) | Traffic-light reference: the same scenario (one-way or two-way) with SUMO's fixed-time light, same logs (`method = "traffic_lights"`) | ready |
 | [run.md](run.md) | **The one way to launch a SUMO run** for any method, one-way or two-way (`run_one`, `scripts/run_sumo.py`): scenario, run, logs in `sumo_output/<run_id>/` | ready |
 | [compatibility.md](compatibility.md) | Stage-2 manoeuvre compatibility: which `(lane, movement)` pairs can share the intersection simultaneously (`COMPATIBLE_PAIRS`, `vehicles_compatible`, `vehicles_conflict`) | ready |
@@ -30,7 +30,7 @@ spec is written.
 | Stage 1: one intersection, one-way roads | Model, FCFS, GA, brute force, dataset | `model`, `encoding`, `fitness`, `ga`, `brute_force`, `dataset`, `kpis` (written) |
 | SUMO | The stage 1 crossing simulated in SUMO, driven by the controller | `sumo_network`, `sumo_env`, `controller`, `calibration`, `baseline_lights`, `run` (written) |
 | Test and analyse stage 1 in SUMO | Run FCFS, GA, hybrid and the traffic lights, check the program behaves and look at the data before scaling up (time-boxed): model vs SUMO, option 2, keep hybrid or not, snapshot recording, which stage next | none (analysis notebooks); decisions go into the specs they change |
-| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `model` (updated), `compatibility` (written), `fitness` (updated), `ga` (updated), `brute_force` (updated), `sumo_network` (updated), `dataset` (updated), `sumo_env` (updated), `controller` (updated), `run` (updated), `baseline_lights` (updated), `calibration` (to update) |
+| Stage 2: two-way roads | More lanes and movements; compatible cars pass together | `model` (updated), `compatibility` (written), `fitness` (updated), `ga` (updated), `brute_force` (updated), `sumo_network` (updated), `dataset` (updated), `sumo_env` (updated), `controller` (updated), `run` (updated), `baseline_lights` (updated), `calibration` (updated) |
 | Stage 3: two adjacent intersections | Cars leaving one intersection arrive at the next | `network`; update of `fitness` |
 | Seq2Seq | A model that learns the GA's passing order from labelled live SUMO snapshots, then runs as a controller method. Needs the SUMO controller. | `snapshot_dataset`, `seq2seq`, `seq2seq_eval` |
 | Experiments | The final runs, statistics and comparisons for the report | `experiments` |
