@@ -3,8 +3,8 @@
 Builds many random instances (batches of cars), each solved by FCFS, the GA
 and, when small enough, brute force: the offline evaluation of the GA and the
 labelling pipeline. Live snapshots recorded in SUMO are the main source of
-Seq2Seq training data (snapshot-dataset spec, later). One instance becomes one
-row of a table, saved as a JSONL file.
+Seq2Seq training data ([snapshot_dataset.md](snapshot_dataset.md)). One
+instance becomes one row of a table, saved as a JSONL file.
 
 Covers Stage 2 (two-way roads: 4 lanes and turns, `two_way=True`) and Stage 1
 (one-way roads, straight only, `two_way=False`, the default). Builds on
@@ -182,7 +182,10 @@ with `pandas.isna`, not `is None`.
 
 ## For the Seq2Seq model (later)
 - **Input:** the `vehicles` list (one step per car). **Target:** `best_code`, or
-  `optimal_code` when it exists (to decide in `seq2seq.md`).
+  `optimal_code` when it exists (to decide in `seq2seq.md`). Live SUMO snapshot
+  datasets ([snapshot_dataset.md](snapshot_dataset.md)) share these core
+  columns (`vehicles`, `best_code`, `optimal_code`, `n_cars`, `two_way`,
+  `switch_time`, `objective`) so both sources use the same loader.
 - **Split:** not stored here. The Seq2Seq code splits the table into train,
   validation and test with scikit-learn's `train_test_split`, stratified by
   `n_cars`, with a fixed `random_state`.
@@ -219,5 +222,6 @@ The Stage-1 generator, records and table already exist. For Stage 2:
 - Different movement weights per lane, or a `crossing_time` per movement
   ([calibration.md](calibration.md)).
 - The split and the Seq2Seq model (`seq2seq.md`).
-- Datasets built from SUMO snapshots (`sumo.md`).
+- Datasets built from live SUMO snapshots
+  ([snapshot_dataset.md](snapshot_dataset.md)).
   
