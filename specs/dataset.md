@@ -180,15 +180,17 @@ booleans and lists come back unchanged; floats are equal within `1e-9` (compare
 with `pytest.approx`); a missing value (`None`) comes back as `NaN`, so test it
 with `pandas.isna`, not `is None`.
 
-## For the Seq2Seq model (later)
-- **Input:** the `vehicles` list (one step per car). **Target:** `best_code`, or
-  `optimal_code` when it exists (to decide in `seq2seq.md`). Live SUMO snapshot
-  datasets ([snapshot_dataset.md](snapshot_dataset.md)) share these core
-  columns (`vehicles`, `best_code`, `optimal_code`, `n_cars`, `two_way`,
-  `switch_time`, `objective`) so both sources use the same loader.
-- **Split:** not stored here. The Seq2Seq code splits the table into train,
-  validation and test with scikit-learn's `train_test_split`, stratified by
-  `n_cars`, with a fixed `random_state`.
+## For the Seq2Seq model
+- **Input:** the `vehicles` list (one step per car). **Target:** `best_code`
+  (or `optimal_code` when specified via `target_col` in
+  [seq2seq.md](seq2seq.md)). Live SUMO snapshot datasets
+  ([snapshot_dataset.md](snapshot_dataset.md)) share these core columns
+  (`vehicles`, `best_code`, `optimal_code`, `n_cars`, `two_way`, `switch_time`,
+  `objective`) so both sources use the same loader.
+- **Split:** not stored here. [seq2seq.md](seq2seq.md#2-grouped-train--validation--test-split)
+  splits the table into train, validation and test with pure-Python
+  `split_dataset` (grouped by `seed` by default, with a fixed seed; no
+  `scikit-learn` required).
 - Once a dataset file is used for training, do not change it: build a new file
   instead, so the split stays the same.
 
@@ -221,7 +223,7 @@ The Stage-1 generator, records and table already exist. For Stage 2:
   [sumo_network.md](sumo_network.md) (build script) and [run.md](run.md).
 - Different movement weights per lane, or a `crossing_time` per movement
   ([calibration.md](calibration.md)).
-- The split and the Seq2Seq model (`seq2seq.md`).
+- The split and the Seq2Seq model ([seq2seq.md](seq2seq.md)).
 - Datasets built from live SUMO snapshots
   ([snapshot_dataset.md](snapshot_dataset.md)).
   

@@ -94,8 +94,9 @@ Raw logs go to `sumo_output/`, summaries to `results/` (see `CLAUDE.md`).
 `queue_length`.
 
 **Decision log**, one row per optimizer call: `run_id`, `time`, `n_cars` (cars in
-the snapshot), `solver` (the algorithm that made the decision: `"fcfs"`, `"ga"`
-or `"brute_force"`; it differs from the run's `method` only in `"hybrid"` runs),
+the snapshot), `solver` (the algorithm that made the decision: `"fcfs"`, `"ga"`,
+`"brute_force"` or `"seq2seq"`; it differs from the run's `method` in `"hybrid"`
+runs, or in `"seq2seq"` runs if an invalid code falls back to `"fcfs"`),
 `code` (the passing order chosen), `decision_time_s`.
 
 **Snapshot log** *(optional, written only when `record_snapshots=True`)*:
@@ -105,9 +106,10 @@ or `"brute_force"`; it differs from the run's `method` only in `"hybrid"` runs),
 [snapshot_dataset.md](snapshot_dataset.md#1-raw-snapshots-recorded-during-sumo-runs).
 
 **Run log**, one row per run: `run_id`, `method` (`"fcfs"`, `"ga"`,
-`"hybrid"`, `"traffic_lights"`, later `"seq2seq"`), `seed`,
+`"hybrid"`, `"seq2seq"`, `"traffic_lights"`), `seed`,
 `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`,
-`teleports`, and the parameters used (`switch_time`, the GA config, ...).
+`teleports`, and the parameters used (`switch_time`, `crossing_time`,
+`ga_config`, `seq2seq_model_id`).
 
 SUMO only checks collisions inside junctions when asked to
 (`--collision.check-junctions`). Without it, `collisions` stays 0 even when cars
