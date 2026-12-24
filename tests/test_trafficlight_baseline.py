@@ -19,7 +19,7 @@ import pytest
 
 from aim.controller import MAX_STEPS, VehicleLogRow, save_run_logs
 from aim.generator import generate_batch
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
 from aim.sumo_network import (
     JUNCTION_ID,
@@ -127,9 +127,9 @@ class FakeSumoEnv:
                 for car in self._cars
                 if car.lane == lane and car.detect_time <= self._time < car.entry_time
             )
-            for lane in LANES
+            for lane in STAGE1_LANES
         }
-        self._queue_log.extend((self._time, lane, queues[lane]) for lane in LANES)
+        self._queue_log.extend((self._time, lane, queues[lane]) for lane in STAGE1_LANES)
         return StepInfo(
             time=self._time,
             queue_lengths=queues,
@@ -295,7 +295,7 @@ def test_save_run_logs_writes_a_baseline_run_like_any_method(tmp_path: Path) -> 
         decisions = list(csv.reader(fh))
     assert decisions == [["run_id", "time", "n_cars", "solver", "code", "decision_time_s"]]
     with paths["queues"].open(encoding="utf-8", newline="") as fh:
-        assert len(list(csv.reader(fh))) == 1 + len(LANES) * STEPS_TO_DONE
+        assert len(list(csv.reader(fh))) == 1 + len(STAGE1_LANES) * STEPS_TO_DONE
     run_data = json.loads(paths["run"].read_text(encoding="utf-8"))
     assert run_data["run_id"] == "traffic_lights-r0.2-s3"
     assert run_data["method"] == "traffic_lights"

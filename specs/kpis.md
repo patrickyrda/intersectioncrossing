@@ -98,10 +98,16 @@ the snapshot), `solver` (the algorithm that made the decision: `"fcfs"`, `"ga"`
 or `"brute_force"`; it differs from the run's `method` only in `"hybrid"` runs),
 `code` (the passing order chosen), `decision_time_s`.
 
+**Snapshot log** *(optional, written only when `record_snapshots=True`)*:
+`snapshots.jsonl`, one JSON object per replan (`run_id`, `decision_index`,
+`time`, `switch_time`, `objective`, `uncommitted`, `ready`, `solver`, `code`,
+`decision_time_s`), defined in
+[snapshot_dataset.md](snapshot_dataset.md#1-raw-snapshots-recorded-during-sumo-runs).
+
 **Run log**, one row per run: `run_id`, `method` (`"fcfs"`, `"ga"`,
 `"hybrid"`, `"traffic_lights"`, later `"seq2seq"`), `seed`,
-`arrival_rate`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, and the
-parameters used (`switch_time`, the GA config, ...).
+`arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`,
+`teleports`, and the parameters used (`switch_time`, the GA config, ...).
 
 SUMO only checks collisions inside junctions when asked to
 (`--collision.check-junctions`). Without it, `collisions` stays 0 even when cars

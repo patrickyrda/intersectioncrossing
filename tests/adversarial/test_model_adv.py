@@ -10,7 +10,7 @@ import typing
 
 import pytest
 
-from aim.model import LANES, Vehicle, lane_queues
+from aim.model import LANES, MOVEMENTS, Vehicle, lane_queues
 
 FIELDS = ("id", "lane", "movement", "arrival_time", "crossing_time")
 
@@ -105,7 +105,7 @@ def test_vehicle_id_unrelated_to_lane_is_accepted() -> None:
 # --- Vehicle validation edge cases ------------------------------------------------
 
 
-@pytest.mark.parametrize("lane", ["D", " L", "L ", "u"])
+@pytest.mark.parametrize("lane", ["X", " L", "L ", "u"])
 def test_vehicle_unknown_lane_raises_naming_lane(lane: str) -> None:
     with pytest.raises(ValueError, match="lane"):
         vehicle(lane=lane)
@@ -157,8 +157,8 @@ def test_vehicle_nan_crossing_time_message_names_crossing_time_not_arrival() -> 
     ("field", "bad"),
     [
         ("id", ""),
-        ("lane", "R"),
-        ("movement", "left"),
+        ("lane", "X"),
+        ("movement", "uturn"),
         ("arrival_time", -1.0),
         ("arrival_time", float("nan")),
         ("crossing_time", 0.0),
@@ -287,6 +287,28 @@ def test_lane_queues_no_overtaking_strict_order(seed: int) -> None:
             assert ahead.arrival_time <= behind.arrival_time
             if ahead.arrival_time == behind.arrival_time:
                 assert ahead.id < behind.id
+
+
+@pytest.mark.parametrize("first", MOVEMENTS)
+@pytest.mark.parametrize("second", MOVEMENTS)
+def test_lane_queues_movement_never_changes_lane_order(first: str, second: str) -> None:
+    """Risk (T27): with several movements, a car overtakes because of its movement.
+
+    In every lane, the order must stay (arrival_time, id) for a later arrival and for a
+    tie, whatever the movements (specs/model.md#lane-order), with keys in LANES order.
+    """
+    expected = {
+        lane: [
+            vehicle(id=f"{lane}1", lane=lane, movement=first, arrival_time=1.0),
+            vehicle(id=f"{lane}2", lane=lane, movement=second, arrival_time=1.0),
+            vehicle(id=f"{lane}0", lane=lane, movement=first, arrival_time=2.0),
+        ]
+        for lane in LANES
+    }
+    batch = [v for queue in expected.values() for v in queue]
+    queues = lane_queues(batch[::-1])
+    assert queues == expected
+    assert list(queues) == list(LANES)
 
 
 @pytest.mark.parametrize("seed", range(50))

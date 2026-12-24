@@ -23,8 +23,9 @@ from types import SimpleNamespace
 import pytest
 
 import aim.sumo_env as sumo_env
+from aim import model
 from aim.generator import generate_batch
-from aim.model import LANES, Vehicle
+from aim.model import STAGE1_LANES, Vehicle
 from aim.sumo_env import (
     ARRIVAL_STEP,
     DEFAULT_CROSSING_TIME,
@@ -41,9 +42,11 @@ from aim.sumo_env import (
     find_sumo,
 )
 from aim.sumo_network import (
+    EXIT_EDGES,
     INCOMING_EDGES,
     MAX_SPEED,
     STEP_LENGTH,
+    NetworkConfig,
     VehicleTypeConfig,
     build_network,
     find_netconvert,
@@ -89,6 +92,12 @@ class TraciImportRecorder(importlib.abc.MetaPathFinder):
 # --- Constants, error and data structures ------------------------------------
 
 
+def test_sumo_env_reads_stage1_lanes_from_model() -> None:
+    """T24 AC1: sumo_env uses the model's STAGE1_LANES and LANES."""
+    assert sumo_env.LANES is model.LANES
+    assert sumo_env.STAGE1_LANES is model.STAGE1_LANES
+
+
 def test_constants_error_and_frozen_dataclasses_match_spec() -> None:
     """AC1: constants, SumoError and the frozen dataclasses' fields and defaults match the spec."""
     assert SPEED_MODE_V2I == 23
@@ -110,6 +119,7 @@ def test_constants_error_and_frozen_dataclasses_match_spec() -> None:
             ("disable_right_of_way", True),
             ("seed", None),
             ("extra_args", ()),
+            ("two_way", False),
         ],
         VehicleRecord: [
             (name, no_default)
@@ -135,7 +145,7 @@ def test_constants_error_and_frozen_dataclasses_match_spec() -> None:
     assert isinstance(config.sumocfg, Path)
     assert config.sumocfg == CFG
     record = VehicleRecord("L1", "L", "straight", 19.5, 2.0, None, None)
-    info = StepInfo(0.1, {"L": 1, "U": 0}, 0, 0, 3)
+    info = StepInfo(0.1, dict.fromkeys(STAGE1_LANES, 0), 0, 0, 3)
     for instance, field in ((config, "gui"), (record, "entry_time"), (info, "time")):
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(instance, field, 1.0)
@@ -187,7 +197,7 @@ def test_invalid_config_values_raise_value_error_naming_field(
 
 
 def test_config_accepts_boundary_values_unchanged() -> None:
-    """Edge case: zero stop_margin, seed 0 and every optional field set are accepted as given."""
+    """Edge case: zero stop_margin, seed 0 and every optional field but two_way set are kept."""
     config = SumoEnvConfig(
         sumocfg=CFG,
         gui=True,
@@ -199,7 +209,7 @@ def test_config_accepts_boundary_values_unchanged() -> None:
         seed=0,
         extra_args=("--quit-on-end",),
     )
-    expected = (CFG, True, 0.05, 50.0, 1.5, 0.0, False, 0, ("--quit-on-end",))
+    expected = (CFG, True, 0.05, 50.0, 1.5, 0.0, False, 0, ("--quit-on-end",), False)
     assert dataclasses.astuple(config) == expected
 
 
@@ -309,6 +319,15 @@ def test_estimate_arrival_time_worked_example_and_bounds() -> None:
         previous = arrivals[-1] if arrivals else None
         arrivals.append(estimate_arrival_time(2.0, 100.0, 195.0, 10.0, previous))
     assert all(behind > ahead for ahead, behind in itertools.pairwise(arrivals))
+
+
+def test_estimate_arrival_time_adds_the_braking_time_of_a_turn() -> None:
+    """T34 AC1: a turn adds its braking time, unless the car is already slower than it."""
+    turning = estimate_arrival_time(**EXAMPLE_ARGS, turn_speed=6.0, decel=4.5)
+    assert turning == pytest.approx(19.678, abs=5e-4)
+    assert estimate_arrival_time(**EXAMPLE_ARGS, turn_speed=12.0, decel=4.5) == 19.5
+    with pytest.raises(ValueError, match="decel"):
+        estimate_arrival_time(**EXAMPLE_ARGS, turn_speed=6.0)
 
 
 @pytest.mark.parametrize(
@@ -660,7 +679,7 @@ def test_lifecycle_context_manager_and_start_errors(
 
     with pytest.raises(KeyError, match="boom"), env as entered:
         assert entered is env and env.is_running
-        assert env.lane_lengths == {"L": LANE_LENGTH, "U": LANE_LENGTH}
+        assert env.lane_lengths == dict.fromkeys(STAGE1_LANES, LANE_LENGTH)
         with pytest.raises(SumoError):
             env.start()  # already running
         raise KeyError("boom")  # not suppressed by __exit__
@@ -749,7 +768,7 @@ def test_close_is_idempotent_and_cleans_up_after_fatal_error_in_step(
     env.close()
     assert fake.conn.close_calls == 1
     assert [r.id for r in env.vehicle_records()] == ["L1"]
-    assert env.queue_records() == [(0.5, "L", 0), (0.5, "U", 0)]
+    assert env.queue_records() == [(0.5, lane, 0) for lane in STAGE1_LANES]
     env.start()  # a crashed environment can be started again, with fresh tracking state
     assert env.is_running and env.vehicle_records() == [] and env.queue_records() == []
 
@@ -845,7 +864,7 @@ def test_stepping_worked_example_tracks_arrivals_junction_queues_and_counters(
     teleports = [0, 0, 0, 0, 0, 0, 2, 0, 0]
     min_expected = [6] * 7 + [3, 0]
     assert infos == [
-        StepInfo(t, dict(zip(LANES, counts, strict=True)), c, tp, m)
+        StepInfo(t, dict(zip(STAGE1_LANES, counts, strict=True)), c, tp, m)
         for t, counts, c, tp, m in zip(
             times, halting, collisions, teleports, min_expected, strict=True
         )
@@ -853,9 +872,29 @@ def test_stepping_worked_example_tracks_arrivals_junction_queues_and_counters(
     assert env.queue_records() == [
         (t, lane, n)
         for t, counts in zip(times, halting, strict=True)
-        for lane, n in zip(LANES, counts, strict=True)
+        for lane, n in zip(STAGE1_LANES, counts, strict=True)
     ]
     assert (env.total_collisions, env.total_teleports) == (1, 2)
+
+
+def test_env_reads_only_the_lanes_of_stage1_lanes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """T24 AC4: with STAGE1_LANES = ("L",), lengths, queues, logs and cars cover only lane L."""
+    monkeypatch.setattr(sumo_env, "STAGE1_LANES", ("L",))
+    frames = worked_example_frames()[:5]  # L and U cars on both incoming lanes, 2 halted on L
+    env, fake = make_env(monkeypatch, tmp_path, frames)
+
+    with env:
+        assert env.lane_lengths == {"L": LANE_LENGTH}
+        queues = [env.step().queue_lengths for _ in frames]
+        assert [v.id for v in env.waiting_vehicles()] == ["L1", "L2", "L3"]
+
+    assert queues == [{"L": 0}] * 4 + [{"L": 2}]
+    assert env.queue_records() == [(f.time, "L", f.halting.get("L", 0)) for f in frames]
+    assert [r.id for r in env.vehicle_records()] == ["L1", "L2", "L3"]
+    lane_ids = {args[0] for name, args, _ in fake.conn.calls if name.startswith("lane.")}
+    assert lane_ids == {"L_in_0"}  # the U lane is never queried
 
 
 def test_hold_release_and_set_speed_send_the_right_traci_commands(
@@ -1035,7 +1074,7 @@ def test_sumo_hold_stops_car_before_stop_line_and_release_lets_it_cross(tmp_path
 
 @pytest.mark.sumo
 @requires_sumo
-@pytest.mark.parametrize("lane", LANES)
+@pytest.mark.parametrize("lane", STAGE1_LANES)
 def test_sumo_release_while_approaching_never_brakes_and_enters_on_time(
     lane: str, tmp_path: Path
 ) -> None:
@@ -1066,3 +1105,42 @@ def test_sumo_release_while_approaching_never_brakes_and_enters_on_time(
     ]
     assert speeds, "the car never appeared on its approach lane in the FCD output"
     assert min(speeds) >= 0.9 * v_free
+
+
+@pytest.mark.sumo
+@requires_sumo
+@pytest.mark.parametrize("max_speed", [13.89, 19.44])
+def test_sumo_two_way_cars_enter_on_time_and_clear_the_junction(
+    max_speed: float, tmp_path: Path
+) -> None:
+    """T34 AC2: the 12 manoeuvres, released 3 s before arrival, enter and exit on time."""
+    cars = [
+        Vehicle(f"{lane}_{movement}", lane, movement, 20.0 * i, 2.0)
+        for i, (lane, movement) in enumerate(EXIT_EDGES)
+    ]
+    net_path = build_network(tmp_path, NetworkConfig(max_speed=max_speed, two_way=True))
+    vtype = VehicleTypeConfig(max_speed=max_speed)
+    rou_path = write_routes(cars, tmp_path / "crossing.rou.xml", vtype, two_way=True)
+    cfg = write_sumocfg(net_path, rou_path, tmp_path / "crossing.sumocfg")
+
+    with SumoEnv(SumoEnvConfig(sumocfg=cfg, two_way=True)) as env:
+
+        def hold_then_release(info: StepInfo) -> bool:
+            """Hold every car until 3 s before its arrival; return whether all have left."""
+            for car in env.waiting_vehicles():
+                if info.time >= car.arrival_time - 3.0:
+                    env.release_vehicle(car.id)
+                else:
+                    assert env.hold_vehicle(car.id)
+            return info.min_expected == 0
+
+        step_until(env, hold_then_release)
+
+    records = env.vehicle_records()
+    expected = [(car.id, car.lane, car.movement) for car in cars]
+    assert [(r.id, r.lane, r.movement) for r in records] == expected
+    for r in records:
+        assert r.entry_time is not None and r.exit_time is not None, r
+        assert r.arrival_time - TOLERANCE <= r.entry_time, r
+        assert r.entry_time <= r.arrival_time + 0.2 + TOLERANCE, r
+        assert r.exit_time - r.entry_time <= 3.0 + TOLERANCE, r

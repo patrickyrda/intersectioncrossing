@@ -12,7 +12,7 @@ import pytest
 
 from aim.controller import VehicleLogRow
 from aim.generator import generate_batch
-from aim.model import LANES
+from aim.model import STAGE1_LANES
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, SumoError, VehicleRecord, find_sumo
 from aim.sumo_network import (
     INCOMING_EDGES,
@@ -99,7 +99,7 @@ class ScriptedEnv:
         self.steps += 1
         return StepInfo(
             time=SCRIPT_TIMES[self.steps - 1],
-            queue_lengths=dict.fromkeys(LANES, self.steps),
+            queue_lengths=dict.fromkeys(STAGE1_LANES, self.steps),
             collisions=self.total_collisions - before[0],
             teleports=self.total_teleports - before[1],
             min_expected=len(SCRIPT_TIMES) - self.steps,
@@ -111,7 +111,7 @@ class ScriptedEnv:
 
     def queue_records(self) -> list[tuple[float, str, int]]:
         """One sample per lane and per step run so far."""
-        return [(SCRIPT_TIMES[k], lane, k + 1) for k in range(self.steps) for lane in LANES]
+        return [(SCRIPT_TIMES[k], lane, k + 1) for k in range(self.steps) for lane in STAGE1_LANES]
 
 
 @pytest.mark.parametrize("max_steps", [1, 2, 3, 4, 5, 6])
@@ -137,7 +137,9 @@ def test_result_reads_the_final_env_state_and_the_absolute_last_step_time(max_st
         COLLISIONS_AFTER[k - 1],
         TELEPORTS_AFTER[k - 1],
     )
-    assert result.queue_log == [(SCRIPT_TIMES[i], lane, i + 1) for i in range(k) for lane in LANES]
+    assert result.queue_log == [
+        (SCRIPT_TIMES[i], lane, i + 1) for i in range(k) for lane in STAGE1_LANES
+    ]
     expected_rows = [
         VehicleLogRow(
             "traffic_lights-s5",
@@ -280,7 +282,7 @@ def light_program(net_path: Path) -> tuple[list[tuple[float, str]], dict[str, in
         for c in root.iter("connection")
         if c.get("tl") == JUNCTION_ID
     }
-    return phases, {lane: link_by_edge[INCOMING_EDGES[lane]] for lane in LANES}
+    return phases, {lane: link_by_edge[INCOMING_EDGES[lane]] for lane in STAGE1_LANES}
 
 
 def signal_at(phases: list[tuple[float, str]], link: int, time: float) -> str:

@@ -3,11 +3,14 @@
 import math
 from dataclasses import dataclass
 
-LANES: tuple[str, ...] = ("L", "U")
-"""Lane labels allowed at stage 1: ``L`` (west to east) and ``U`` (north to south)."""
+LANES: tuple[str, ...] = ("L", "R", "U", "D")
+"""Incoming lane labels: from the west (``L``), east (``R``), north (``U``) and south (``D``)."""
 
-MOVEMENTS: tuple[str, ...] = ("straight",)
-"""Movements allowed at stage 1: every vehicle goes straight."""
+STAGE1_LANES: tuple[str, ...] = ("L", "U")
+"""Lane labels of stage 1, for the modules that only support stage 1."""
+
+MOVEMENTS: tuple[str, ...] = ("straight", "left", "right")
+"""Movements allowed at the intersection; U-turns are not allowed."""
 
 
 @dataclass(frozen=True)
@@ -17,7 +20,7 @@ class Vehicle:
     Attributes:
         id: Unique, non-empty name, e.g. ``"L1"``.
         lane: Lane label, one of ``LANES``.
-        movement: Where the vehicle goes; ``"straight"`` only at stage 1.
+        movement: Where the vehicle goes, one of ``MOVEMENTS``.
         arrival_time: Earliest time (s) it could enter the conflict zone in
             free flow; finite and ``>= 0``.
         crossing_time: Time (s) it occupies the conflict zone; finite and ``> 0``.

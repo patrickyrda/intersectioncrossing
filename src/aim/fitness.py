@@ -3,6 +3,7 @@
 import math
 from dataclasses import dataclass
 
+from aim.compatibility import Manoeuvre, vehicles_conflict
 from aim.encoding import decode
 from aim.model import Vehicle
 
@@ -36,14 +37,16 @@ class Passage:
 def schedule(order: list[Vehicle], switch_time: float = SWITCH_TIME) -> list[Passage]:
     """Compute entry and release times of each vehicle of a passing order.
 
-    The first car enters at its arrival time. Each next car enters at
-    ``max(arrival_time, previous release + gap)``, where ``gap`` is
-    ``switch_time`` if its lane differs from the previous car's, else 0.
+    Each car enters as early as its arrival time and all the earlier cars allow:
+    it waits for the release of an earlier car of its own lane, and for the
+    release plus ``switch_time`` of an earlier conflicting car of another lane.
+    An earlier compatible car does not delay it, so they can cross in parallel.
     The no-overtaking rule is not checked.
 
     Args:
         order: Vehicles in passing order; not modified.
-        switch_time: Extra time (s) at each switch of lane; finite and ``>= 0``.
+        switch_time: Extra time (s) after a conflicting car of another lane;
+            finite and ``>= 0``.
 
     Returns:
         One ``Passage`` per vehicle, in the same order.
@@ -54,22 +57,27 @@ def schedule(order: list[Vehicle], switch_time: float = SWITCH_TIME) -> list[Pas
     if not math.isfinite(switch_time) or switch_time < 0:
         raise ValueError(f"switch_time must be finite and >= 0, got {switch_time!r}")
     passages: list[Passage] = []
+    # Release times never decrease within a lane, so the latest passage of each
+    # manoeuvre (at most 12) is enough: it is the one that delays the most.
+    latest: dict[Manoeuvre, Passage] = {}
     for vehicle in order:
-        if not passages:
-            entry = vehicle.arrival_time
-        else:
-            previous = passages[-1]
-            gap = switch_time if vehicle.lane != previous.vehicle.lane else 0.0
-            entry = max(vehicle.arrival_time, previous.release_time + gap)
-        passages.append(Passage(vehicle, entry, entry + vehicle.crossing_time))
+        entry = vehicle.arrival_time
+        for earlier in latest.values():
+            if earlier.vehicle.lane == vehicle.lane:
+                entry = max(entry, earlier.release_time)
+            elif vehicles_conflict(earlier.vehicle, vehicle):
+                entry = max(entry, earlier.release_time + switch_time)
+        passage = Passage(vehicle, entry, entry + vehicle.crossing_time)
+        passages.append(passage)
+        latest[vehicle.lane, vehicle.movement] = passage
     return passages
 
 
 def clearing_time(passages: list[Passage]) -> float:
-    """Return the release time of the last passage, or ``0.0`` if empty."""
+    """Return the latest release time across ``passages``, or ``0.0`` if empty."""
     if not passages:
         return 0.0
-    return float(passages[-1].release_time)
+    return float(max(p.release_time for p in passages))
 
 
 def average_waiting_time(passages: list[Passage]) -> float:

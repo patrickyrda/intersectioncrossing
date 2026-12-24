@@ -20,16 +20,16 @@ from pathlib import Path
 from types import ModuleType, TracebackType
 from typing import Any, Self
 
-from aim.model import LANES, Vehicle
-from aim.sumo_network import INCOMING_EDGES, JUNCTION_ID, OUTGOING_EDGES
+from aim.model import LANES, MOVEMENTS, STAGE1_LANES, Vehicle
+from aim.sumo_network import EXIT_EDGES, INCOMING_EDGES, JUNCTION_ID
 
 __all__ = [
     "ARRIVAL_STEP",
     "DEFAULT_CROSSING_TIME",
+    "EXIT_EDGES",
     "HOLD_DURATION",
     "INCOMING_EDGES",
     "JUNCTION_ID",
-    "OUTGOING_EDGES",
     "SPEED_MODE_V2I",
     "STOP_MARGIN",
     "StepInfo",
@@ -95,7 +95,7 @@ def _validate_bool(name: str, value: bool) -> None:
 
 @dataclass(frozen=True)
 class SumoEnvConfig:
-    """How to launch SUMO and control the stage-1 crossing.
+    """How to launch SUMO and control the crossing.
 
     Attributes:
         sumocfg: Path to the ``.sumocfg`` file; a non-empty ``str`` is converted to ``Path``.
@@ -109,6 +109,8 @@ class SumoEnvConfig:
             the uncontrolled and traffic-light baselines.
         seed: SUMO random seed passed with ``--seed``; ``None`` passes no seed.
         extra_args: Extra command-line arguments appended to the SUMO command.
+        two_way: ``True`` for a two-way network (4 lanes, turns), ``False`` for the
+            stage-1 one-way network; must be the value the network was built with.
     """
 
     sumocfg: Path
@@ -120,6 +122,7 @@ class SumoEnvConfig:
     disable_right_of_way: bool = True
     seed: int | None = None
     extra_args: tuple[str, ...] = ()
+    two_way: bool = False
 
     def __post_init__(self) -> None:
         """Convert a ``str`` sumocfg to ``Path``; raise ``ValueError`` naming an invalid field."""
@@ -144,6 +147,7 @@ class SumoEnvConfig:
             isinstance(arg, str) for arg in self.extra_args
         ):
             raise ValueError(f"extra_args must be a tuple of str, got {self.extra_args!r}")
+        _validate_bool("two_way", self.two_way)
 
 
 @dataclass(frozen=True)
@@ -152,8 +156,9 @@ class VehicleRecord:
 
     Attributes:
         id: SUMO vehicle ID.
-        lane: Lane label from ``LANES`` (``"L"`` or ``"U"``).
-        movement: ``"straight"`` at stage 1.
+        lane: Lane label, from ``LANES`` (two-way) or ``STAGE1_LANES`` (one-way).
+        movement: One of ``MOVEMENTS``, read from the car's route; always
+            ``"straight"`` on a one-way network.
         arrival_time: Frozen free-flow junction arrival estimate (s).
         crossing_time: Crossing time given to the optimizer (s).
         entry_time: Simulation time (s) when the car entered junction ``J``; ``None`` if
@@ -177,7 +182,7 @@ class StepInfo:
 
     Attributes:
         time: Simulation time after the step (s).
-        queue_lengths: Halted cars (speed ``< 0.1`` m/s) per lane label (``"L"``, ``"U"``).
+        queue_lengths: Halted cars (speed ``< 0.1`` m/s) per lane label of the run.
         collisions: Collision events during this step.
         teleports: Cars that started teleporting during this step.
         min_expected: SUMO's minimum expected number of vehicles (``0`` means all
@@ -257,6 +262,8 @@ def estimate_arrival_time(
     lane_length: float,
     free_flow_speed: float,
     prev_arrival_time: float | None = None,
+    turn_speed: float | None = None,
+    decel: float | None = None,
 ) -> float:
     """Estimate when a car reaches the junction in free flow.
 
@@ -268,9 +275,14 @@ def estimate_arrival_time(
         free_flow_speed: Free-flow speed (m/s) of the car; finite and ``> 0``.
         prev_arrival_time: Arrival estimate (s) of the previous car of the same lane,
             if any; finite and ``>= 0``.
+        turn_speed: Speed limit (m/s) of the car's manoeuvre inside the junction, if
+            known; finite and ``> 0``.
+        decel: Deceleration (m/s^2) of the car; finite and ``> 0``, required with
+            ``turn_speed``.
 
     Returns:
-        ``sim_time + max(0, lane_length - lane_position) / free_flow_speed`` (s), raised
+        ``sim_time + max(0, lane_length - lane_position) / free_flow_speed`` (s), plus
+        the time lost braking when ``turn_speed`` is below ``free_flow_speed``, raised
         to at least ``prev_arrival_time + ARRIVAL_STEP`` when ``prev_arrival_time`` is
         given, so arrival times are strictly increasing along a lane (no overtaking).
 
@@ -283,8 +295,16 @@ def estimate_arrival_time(
     _validate_positive("free_flow_speed", free_flow_speed)
     if prev_arrival_time is not None:
         _validate_non_negative("prev_arrival_time", prev_arrival_time)
+    if turn_speed is not None:
+        _validate_positive("turn_speed", turn_speed)
+    if turn_speed is not None or decel is not None:
+        _validate_positive("decel", decel)  # also refuses a turn_speed without decel
     remaining = max(0.0, lane_length - lane_position)
     raw = sim_time + remaining / free_flow_speed
+    if turn_speed is not None:
+        # Without the min, a car slower than the turn would get a delay without braking.
+        junction_speed = min(free_flow_speed, turn_speed)
+        raw += (free_flow_speed - junction_speed) ** 2 / (2 * decel * free_flow_speed)
     if prev_arrival_time is None:
         return float(raw)
     return float(max(raw, prev_arrival_time + ARRIVAL_STEP))
@@ -350,6 +370,7 @@ class _TrackedVehicle:
 
     id: str
     lane: str
+    movement: str
     arrival_time: float
     crossing_time: float
     length: float
@@ -361,7 +382,7 @@ class _TrackedVehicle:
         return VehicleRecord(
             id=self.id,
             lane=self.lane,
-            movement="straight",
+            movement=self.movement,
             arrival_time=self.arrival_time,
             crossing_time=self.crossing_time,
             entry_time=self.entry_time,
@@ -370,7 +391,10 @@ class _TrackedVehicle:
 
 
 class SumoEnv:
-    """A SUMO simulation of the stage-1 crossing, driven through TraCI.
+    """A SUMO simulation of the crossing, driven through TraCI.
+
+    It covers the 4 lanes and the turns of a two-way network when ``config.two_way`` is
+    ``True``, else the 2 lanes of the stage-1 one-way network, straight only.
 
     Use it as a context manager (``with SumoEnv(config) as env:``): ``start()`` is called
     on entry and ``close()`` always on exit, without suppressing exceptions. Every
@@ -380,11 +404,13 @@ class SumoEnv:
     def __init__(self, config: SumoEnvConfig) -> None:
         """Create a stopped environment for ``config``; SUMO is launched by ``start()``."""
         self._config = config
+        self._lanes = LANES if config.two_way else STAGE1_LANES
         self._conn: Any = None
         self._traci_error: type[Exception] = _NotRaised
         self._fatal_error: type[Exception] = _NotRaised
         self._lane_lengths: dict[str, float] = {}
         self._lane_max_speeds: dict[str, float] = {}
+        self._turn_speeds: dict[tuple[str, str], float] = {}
         self._vehicles: dict[str, _TrackedVehicle] = {}
         self._last_arrival: dict[str, float] = {}
         self._held: set[str] = set()
@@ -412,8 +438,9 @@ class SumoEnv:
         """Launch SUMO, connect to it through TraCI and reset the tracking state.
 
         Raises:
-            SumoError: If SUMO is already running, or a TraCI error occurs during startup
-                (the connection is closed first).
+            SumoError: If SUMO is already running, a TraCI error occurs during startup, or
+                ``config.two_way`` is set for a network that is not two-way (the
+                connection is closed first).
             FileNotFoundError: If ``config.sumocfg`` is not a file or SUMO cannot be found.
             ImportError: If ``traci`` cannot be imported.
             ValueError: If ``config.stop_margin`` is not shorter than every incoming lane
@@ -432,13 +459,21 @@ class SumoEnv:
         conn: Any = None
         lane_lengths: dict[str, float] = {}
         lane_max_speeds: dict[str, float] = {}
+        turn_speeds: dict[tuple[str, str], float] = {}
         try:
             traci.start(command, label=label)
             conn = traci.getConnection(label)
-            for lane in LANES:
+            for lane in self._lanes:
                 lane_id = _lane_id(INCOMING_EDGES[lane])
                 lane_lengths[lane] = float(conn.lane.getLength(lane_id))
                 lane_max_speeds[lane] = float(conn.lane.getMaxSpeed(lane_id))
+            if self._config.two_way:
+                for (lane, movement), exit_edge in EXIT_EDGES.items():
+                    for link in conn.lane.getLinks(_lane_id(INCOMING_EDGES[lane])):
+                        # link[0] is the exit lane, link[4] the lane inside the junction.
+                        if link[0] == _lane_id(exit_edge):
+                            turn_speed = float(conn.lane.getMaxSpeed(link[4]))
+                            turn_speeds[(lane, movement)] = turn_speed
         except (traci_error, fatal_error) as exc:
             _discard_connection(traci, label, conn)
             raise SumoError(f"could not start SUMO with {command}: {exc}") from exc
@@ -449,11 +484,16 @@ class SumoEnv:
                     f"stop_margin ({self._config.stop_margin} m) must be shorter than the "
                     f"incoming lane of {lane!r} ({length} m)"
                 )
+        if self._config.two_way and turn_speeds.keys() != EXIT_EDGES.keys():
+            _discard_connection(traci, label, conn)
+            missing = sorted(EXIT_EDGES.keys() - turn_speeds.keys())
+            raise SumoError(f"the network is not two-way: no connection for {missing}")
         self._conn = conn
         self._traci_error = traci_error
         self._fatal_error = fatal_error
         self._lane_lengths = lane_lengths
         self._lane_max_speeds = lane_max_speeds
+        self._turn_speeds = turn_speeds
         self._vehicles = {}
         self._last_arrival = {}
         self._held = set()
@@ -536,8 +576,8 @@ class SumoEnv:
 
         Raises:
             SumoError: If SUMO is not running, crashed or closed during the step (the
-                environment is closed, the error chained to the TraCI one), or a TraCI
-                call failed.
+                environment is closed, the error chained to the TraCI one), a TraCI
+                call failed, or a new car's route matches no movement of its lane.
         """
         conn = self._require_running()
         with self._traci_errors("stepping the simulation"):
@@ -547,12 +587,12 @@ class SumoEnv:
             self._track_junction(conn, now)
             queue_lengths = {
                 lane: int(conn.lane.getLastStepHaltingNumber(_lane_id(INCOMING_EDGES[lane])))
-                for lane in LANES
+                for lane in self._lanes
             }
             collisions = len(conn.simulation.getCollisions())
             teleports = int(conn.simulation.getStartingTeleportNumber())
             min_expected = int(conn.simulation.getMinExpectedNumber())
-        self._queue_log.extend((now, lane, queue_lengths[lane]) for lane in LANES)
+        self._queue_log.extend((now, lane, queue_lengths[lane]) for lane in self._lanes)
         self._total_collisions += collisions
         self._total_teleports += teleports
         return StepInfo(
@@ -565,7 +605,7 @@ class SumoEnv:
 
     def _detect_new_vehicles(self, conn: Any, now: float) -> None:
         """Record the cars seen for the first time on an incoming lane, front to back."""
-        for lane in LANES:
+        for lane in self._lanes:
             lane_id = _lane_id(INCOMING_EDGES[lane])
             for veh_id in reversed(conn.lane.getLastStepVehicleIDs(lane_id)):
                 if veh_id in self._vehicles:
@@ -573,14 +613,33 @@ class SumoEnv:
                 pos = float(conn.vehicle.getLanePosition(veh_id))
                 veh_max_speed = float(conn.vehicle.getMaxSpeed(veh_id))
                 veh_length = float(conn.vehicle.getLength(veh_id))
+                movement, turn_speed, decel = "straight", None, None
+                if self._config.two_way:
+                    route = conn.vehicle.getRoute(veh_id)
+                    matches = [m for m in MOVEMENTS if EXIT_EDGES[(lane, m)] == route[-1]]
+                    if not matches:
+                        raise SumoError(
+                            f"route {route} of vehicle {veh_id!r} matches no movement "
+                            f"of lane {lane!r}"
+                        )
+                    movement = matches[0]
+                    turn_speed = self._turn_speeds[(lane, movement)]
+                    decel = float(conn.vehicle.getDecel(veh_id))
                 v_free = min(self._lane_max_speeds[lane], veh_max_speed)
                 arrival_time = estimate_arrival_time(
-                    now, pos, self._lane_lengths[lane], v_free, self._last_arrival.get(lane)
+                    now,
+                    pos,
+                    self._lane_lengths[lane],
+                    v_free,
+                    self._last_arrival.get(lane),
+                    turn_speed,
+                    decel,
                 )
                 self._last_arrival[lane] = arrival_time
                 self._vehicles[veh_id] = _TrackedVehicle(
                     id=veh_id,
                     lane=lane,
+                    movement=movement,
                     arrival_time=arrival_time,
                     crossing_time=self._config.crossing_time,
                     length=veh_length,
@@ -601,15 +660,15 @@ class SumoEnv:
                 if vehicle.entry_time is not None and vehicle.exit_time is None:
                     vehicle.exit_time = now
                 continue
-            outgoing = OUTGOING_EDGES[vehicle.lane]
+            exit_edge = EXIT_EDGES[(vehicle.lane, vehicle.movement)]
             if vehicle.entry_time is None and (
-                road_id.startswith(junction_prefix) or road_id == outgoing
+                road_id.startswith(junction_prefix) or road_id == exit_edge
             ):
                 vehicle.entry_time = now
                 self._held.discard(vehicle.id)
             if (
                 vehicle.exit_time is None
-                and road_id == outgoing
+                and road_id == exit_edge
                 and float(conn.vehicle.getLanePosition(vehicle.id)) >= vehicle.length
             ):
                 vehicle.exit_time = now
@@ -626,7 +685,8 @@ class SumoEnv:
         """Cars on an incoming lane that have not entered ``J`` yet, as ``Vehicle`` objects.
 
         Only cars within ``config.control_zone_length`` of the stop line are returned when
-        it is set. Each car keeps its frozen ``arrival_time`` and its ``crossing_time``.
+        it is set. Each car keeps its ``movement``, frozen ``arrival_time`` and
+        ``crossing_time``.
 
         Returns:
             The vehicles sorted by ``(arrival_time, id)``.
@@ -638,7 +698,7 @@ class SumoEnv:
         zone = self._config.control_zone_length
         vehicles: list[Vehicle] = []
         with self._traci_errors("reading the waiting vehicles"):
-            for lane in LANES:
+            for lane in self._lanes:
                 lane_id = _lane_id(INCOMING_EDGES[lane])
                 for veh_id in conn.lane.getLastStepVehicleIDs(lane_id):
                     tracked = self._vehicles.get(veh_id)
@@ -654,7 +714,7 @@ class SumoEnv:
                         Vehicle(
                             id=veh_id,
                             lane=lane,
-                            movement="straight",
+                            movement=tracked.movement,
                             arrival_time=tracked.arrival_time,
                             crossing_time=tracked.crossing_time,
                         )

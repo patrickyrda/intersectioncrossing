@@ -75,28 +75,17 @@ In `src/aim/compatibility.py`:
   unordered compatible manoeuvre pairs from the table above (each element is a
   2-element `frozenset({a, b})`).
 
-### `are_compatible`
-`are_compatible(a: Manoeuvre, b: Manoeuvre) -> bool`
-- Returns `True` if manoeuvres `a` and `b` may share the intersection
-  simultaneously (`frozenset((a, b)) in COMPATIBLE_PAIRS`), else `False`.
-- Returns `False` whenever `a[0] == b[0]` (including `a == b`).
-
-### `conflicts`
-`conflicts(a: Manoeuvre, b: Manoeuvre) -> bool`
-- Exact logical complement of `are_compatible`: returns
-  `not are_compatible(a, b)` (after validating both arguments).
-
 ### `vehicles_compatible` and `vehicles_conflict`
-- `vehicles_compatible(v1: Vehicle, v2: Vehicle) -> bool`:
-  returns `are_compatible((v1.lane, v1.movement), (v2.lane, v2.movement))`.
-- `vehicles_conflict(v1: Vehicle, v2: Vehicle) -> bool`:
-  returns `not vehicles_compatible(v1, v2)`.
+- `vehicles_compatible(v1: Vehicle, v2: Vehicle) -> bool`: returns `True` if
+  the manoeuvres `(v1.lane, v1.movement)` and `(v2.lane, v2.movement)` form a
+  pair in `COMPATIBLE_PAIRS`, else `False`. Two vehicles of the same lane are
+  never compatible.
+- `vehicles_conflict(v1: Vehicle, v2: Vehicle) -> bool`: exact logical
+  complement, returns `not vehicles_compatible(v1, v2)`.
 
 ## Rules
-- In `are_compatible(a, b)` and `conflicts(a, b)`:
-  - `a` and `b` must each be a 2-tuple `(lane, movement)` with `lane in LANES`
-    and `movement in MOVEMENTS`; otherwise raise `ValueError` naming `a` or
-    `b`.
+- The functions do not validate lanes or movements: `Vehicle` already rejects
+  invalid ones ([model.md](model.md#vehicle)).
 - `COMPATIBLE_PAIRS` is immutable (`frozenset` of `frozenset`s); no global
   mutable state.
 - None of the functions mutate their inputs.
@@ -122,24 +111,23 @@ Given six vehicles:
 ## Properties (useful for tests)
 - `len(COMPATIBLE_PAIRS) == 24`, and every element has size 2 with both
   endpoints valid `(lane, movement)` pairs from distinct lanes.
-- **Irreflexive compatibility / reflexive conflict:** for every valid manoeuvre
-  `m`, `are_compatible(m, m) is False` and `conflicts(m, m) is True`.
-- **Symmetry:** for all valid `a, b`, `are_compatible(a, b) == are_compatible(b, a)`
-  and `conflicts(a, b) == conflicts(b, a)`.
-- **Complement:** `conflicts(a, b) is (not are_compatible(a, b))` for all valid
-  `a, b`.
-- **Same incoming lane never compatible:** if `a[0] == b[0]`, then
-  `are_compatible(a, b) is False`.
-- **Same outgoing arm never compatible:** two manoeuvres exiting to the same
-  direction always have `conflicts(a, b) is True`.
-- **90-degree rotational symmetry:** rotating both lanes by `L -> U -> R -> D -> L`
-  preserves `are_compatible` and `conflicts` for all 144 ordered pairs.
-- **Stage 1 compatibility:** `conflicts(("L", "straight"), ("U", "straight")) is True`.
-- **Vehicle wrappers agree:** `vehicles_compatible(v1, v2) == are_compatible((v1.lane, v1.movement), (v2.lane, v2.movement))`.
+- The other properties hold for all 144 ordered pairs of manoeuvres, checked on
+  vehicles `v1`, `v2` doing them:
+  - **Same manoeuvre:** two vehicles with the same manoeuvre conflict.
+  - **Symmetry:** swapping `v1` and `v2` changes neither function's result.
+  - **Complement:** `vehicles_conflict(v1, v2) is (not vehicles_compatible(v1, v2))`.
+  - **Same incoming lane never compatible:** if `v1.lane == v2.lane`, then
+    `vehicles_compatible(v1, v2) is False`.
+  - **Same outgoing arm never compatible:** two vehicles exiting to the same
+    direction always conflict.
+  - **90-degree rotational symmetry:** rotating both lanes by
+    `L -> U -> R -> D -> L` changes neither function's result.
+- **Stage 1 compatibility:** a straight car from `L` and a straight car from `U`
+  conflict.
 
 ## Suggested tickets
 1. Compatibility table and helpers (`Manoeuvre`, `COMPATIBLE_PAIRS`,
-   `are_compatible`, `conflicts`, `vehicles_compatible`, `vehicles_conflict`).
+   `vehicles_compatible`, `vehicles_conflict`).
    Files: `src/aim/compatibility.py`, `tests/test_compatibility.py`.
    Depends on: Stage-2 model ticket (`specs/model.md`).
 

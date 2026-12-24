@@ -59,14 +59,16 @@ def _patch_runner(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
         calls.append(("build_network", (Path(out_dir), config)))
         return Path(out_dir) / "crossing.net.xml"
 
-    def fake_generate_batch(n_cars: int, seed: int, arrival_rate: float) -> list[str]:
+    def fake_generate_batch(
+        n_cars: int, seed: int, arrival_rate: float, *, two_way: bool
+    ) -> list[str]:
         """Record the batch generation."""
-        calls.append(("generate_batch", (n_cars, seed, arrival_rate)))
+        calls.append(("generate_batch", (n_cars, seed, arrival_rate, two_way)))
         return ["cars"]
 
-    def fake_write_routes(vehicles: list[str], path: Path) -> Path:
+    def fake_write_routes(vehicles: list[str], path: Path, *, two_way: bool) -> Path:
         """Record the routes file."""
-        calls.append(("write_routes", (vehicles, Path(path))))
+        calls.append(("write_routes", (vehicles, Path(path), two_way)))
         return Path(path)
 
     def fake_write_sumocfg(net: Path, rou: Path, path: Path) -> Path:
@@ -114,12 +116,13 @@ def test_run_one_unknown_method_raises_before_building(
 
 
 @pytest.mark.parametrize(
-    ("method", "junction_type", "disable_row"),
+    ("method", "junction_type", "disable_row", "two_way"),
     [
-        ("fcfs", "priority", True),
-        ("ga", "priority", True),
-        ("hybrid", "priority", True),
-        ("traffic_lights", "traffic_light", False),
+        ("fcfs", "priority", True, False),
+        ("ga", "priority", True, False),
+        ("hybrid", "priority", True, False),
+        ("traffic_lights", "traffic_light", False, False),
+        ("ga", "priority", True, True),
     ],
 )
 def test_run_one_mocked_builds_scenario_runs_method_and_saves_logs(
@@ -128,17 +131,18 @@ def test_run_one_mocked_builds_scenario_runs_method_and_saves_logs(
     method: str,
     junction_type: str,
     disable_row: bool,
+    two_way: bool,
 ) -> None:
-    """AC2: run_one builds sumo/runs/<run_id>/, opens SumoEnv, runs the method, saves logs."""
+    """AC2, T37 AC1: run_one builds sumo/runs/<run_id>/, runs the method, passes two_way on."""
     monkeypatch.chdir(tmp_path)
     calls = _patch_runner(monkeypatch)
     result = calls.pop(0)[1]
 
     returned = runner.run_one(
-        method, seed=3, arrival_rate=0.2, crossing_time=1.75, switch_time=0.65
+        method, seed=3, arrival_rate=0.2, crossing_time=1.75, switch_time=0.65, two_way=two_way
     )
 
-    run_id = f"{method}-r0.2-s3"
+    run_id = f"{'two_way-' if two_way else ''}{method}-r0.2-n60-ct1.75-st0.65-s3"
     scenario = Path("sumo") / "runs" / run_id
     cfg = scenario / "crossing.sumocfg"
     rou = scenario / "crossing.rou.xml"
@@ -153,9 +157,9 @@ def test_run_one_mocked_builds_scenario_runs_method_and_saves_logs(
             ),
         )
     assert calls == [
-        ("build_network", (scenario, NetworkConfig(junction_type=junction_type))),
-        ("generate_batch", (60, 3, 0.2)),
-        ("write_routes", (["cars"], rou)),
+        ("build_network", (scenario, NetworkConfig(junction_type=junction_type, two_way=two_way))),
+        ("generate_batch", (60, 3, 0.2, two_way)),
+        ("write_routes", (["cars"], rou, two_way)),
         ("write_sumocfg", (net, rou, cfg)),
         (
             "SumoEnv",
@@ -165,6 +169,7 @@ def test_run_one_mocked_builds_scenario_runs_method_and_saves_logs(
                 crossing_time=1.75,
                 disable_right_of_way=disable_row,
                 seed=3,
+                two_way=two_way,
             ),
         ),
         run_call,
@@ -184,9 +189,9 @@ def test_run_one_mocked_passes_n_cars_and_gui(
         "fcfs", seed=1, arrival_rate=0.1, crossing_time=2.0, switch_time=1.0, n_cars=7, gui=True
     )
     by_name = dict(calls)
-    assert by_name["generate_batch"] == (7, 1, 0.1)
+    assert by_name["generate_batch"] == (7, 1, 0.1, False)
     assert by_name["SumoEnv"].gui is True
-    assert by_name["run_controller"].run_id == "fcfs-r0.1-s1"
+    assert by_name["run_controller"].run_id == "fcfs-r0.1-n7-ct2-st1-s1"
 
 
 def _patch_script(monkeypatch: pytest.MonkeyPatch, script: ModuleType) -> list[dict[str, Any]]:
@@ -213,7 +218,7 @@ def test_main_placeholder_values_calls_run_one_and_prints_summary(
     script = _load_script()
     calls = _patch_script(monkeypatch, script)
 
-    def no_calibration() -> None:
+    def no_calibration(path: Path) -> None:
         """Fail if the calibration file is read."""
         raise AssertionError("load_calibration must not be called")
 
@@ -229,6 +234,7 @@ def test_main_placeholder_values_calls_run_one_and_prints_summary(
             "switch_time": SWITCH_TIME,
             "n_cars": 60,
             "gui": False,
+            "two_way": False,
         }
     ]
     out = capsys.readouterr().out
@@ -240,26 +246,39 @@ def test_main_placeholder_values_calls_run_one_and_prints_summary(
     assert "sumo_output/ga-r0.2-s3/" in out
 
 
+@pytest.mark.parametrize(
+    ("option", "path", "two_way"),
+    [
+        ([], "results/calibration.json", False),
+        (["--two-way"], "results/calibration_two_way.json", True),
+    ],
+)
 def test_main_reads_calibration_file_by_default(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    option: list[str],
+    path: str,
+    two_way: bool,
 ) -> None:
-    """AC3: without --placeholder-values the values come from load_calibration()."""
+    """AC3, T37 AC2: the values come from the calibration file of the chosen network."""
     monkeypatch.chdir(tmp_path)
     script = _load_script()
     calls = _patch_script(monkeypatch, script)
-    monkeypatch.setattr(
-        script, "load_calibration", lambda: {"crossing_time": 1.75, "switch_time": 0.65}
-    )
+    # Only the expected file exists: reading another one is a KeyError.
+    files = {Path(path): {"crossing_time": 1.75, "switch_time": 0.65}}
+    monkeypatch.setattr(script, "load_calibration", lambda asked: files[asked])
 
-    argv = ["--method", "traffic_lights", "--seed", "3", "--n-cars", "20", "--gui"]
+    argv = ["--method", "traffic_lights", "--seed", "3", "--n-cars", "20", "--gui", *option]
     assert script.main(argv) == 0
     assert calls[0]["crossing_time"] == 1.75
     assert calls[0]["switch_time"] == 0.65
     assert calls[0]["n_cars"] == 20 and calls[0]["gui"] is True
-    values_line = next(
-        line for line in capsys.readouterr().out.splitlines() if line.startswith("values:")
-    )
-    assert "results/calibration.json" in values_line
+    assert calls[0]["two_way"] is two_way
+    out = capsys.readouterr().out
+    assert f"two_way: {'yes' if two_way else 'no'}\n" in out
+    values_line = next(line for line in out.splitlines() if line.startswith("values:"))
+    assert f"({path})" in values_line
     assert "1.75" in values_line and "0.65" in values_line
 
 
@@ -310,12 +329,13 @@ requires_sumo = pytest.mark.skipif(
 
 @pytest.mark.sumo
 @requires_sumo
+@pytest.mark.parametrize("two_way", [False, True])
 def test_run_one_real_sumo_four_methods_safe_and_paired(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, two_way: bool
 ) -> None:
-    """AC4: the four methods run 20 cars safely, write the logs and see the same cars."""
+    """AC4, T37 AC3: the four methods run 20 cars safely, write the logs, see the same cars."""
     monkeypatch.chdir(tmp_path)
-    car_ids: dict[str, set[str]] = {}
+    cars: dict[str, set[tuple[str, str, str]]] = {}
     for method in runner.RUN_METHODS:
         result = runner.run_one(
             method,
@@ -324,15 +344,19 @@ def test_run_one_real_sumo_four_methods_safe_and_paired(
             crossing_time=DEFAULT_CROSSING_TIME,
             switch_time=SWITCH_TIME,
             n_cars=20,
+            two_way=two_way,
         )
         assert result.collisions == 0, method
         assert result.teleports == 0, method
-        log_dir = tmp_path / "sumo_output" / f"{method}-r0.2-s0"
+        run_id = f"{'two_way-' if two_way else ''}{method}-r0.2-n20-ct2-st1-s0"
+        log_dir = tmp_path / "sumo_output" / run_id
         for name in _LOG_FILES:
             assert (log_dir / name).is_file(), (method, name)
         run = json.loads((log_dir / "run.json").read_text(encoding="utf-8"))
         assert run["method"] == method
         with (log_dir / "vehicles.csv").open(encoding="utf-8", newline="") as fh:
-            car_ids[method] = {row["id"] for row in csv.DictReader(fh)}
-    assert len(car_ids["fcfs"]) == 20
-    assert all(ids == car_ids["fcfs"] for ids in car_ids.values())
+            rows = list(csv.DictReader(fh))
+        assert len(rows) == 20 and all(row["exit_time"] for row in rows), method
+        cars[method] = {(row["id"], row["lane"], row["movement"]) for row in rows}
+    assert len(cars["fcfs"]) == 20
+    assert all(seen == cars["fcfs"] for seen in cars.values())

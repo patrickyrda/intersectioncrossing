@@ -2,8 +2,8 @@
 
 Written by the verifier for issue #31 (#constants-and-errors, #data-structures,
 #helper-functions; none of those tests needs SUMO or traci) and for issue #32 (#sumoenv:
-a mocked TraCI, plus ``@pytest.mark.sumo`` tests that need SUMO). Every expectation below
-comes from the spec.
+a mocked TraCI, plus ``@pytest.mark.sumo`` tests that need SUMO), then for issue #69
+(two-way roads). Every expectation below comes from the spec.
 """
 
 import dataclasses
@@ -24,7 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 import aim.sumo_env as sumo_env
-from aim.model import LANES, Vehicle
+from aim.model import LANES, STAGE1_LANES, Vehicle
 from aim.sumo_env import (
     ARRIVAL_STEP,
     HOLD_DURATION,
@@ -38,6 +38,7 @@ from aim.sumo_env import (
     find_sumo,
 )
 from aim.sumo_network import (
+    EXIT_EDGES,
     INCOMING_EDGES,
     JUNCTION_ID,
     OUTGOING_EDGES,
@@ -247,8 +248,8 @@ class MockConnection:
         """Start before the first frame."""
         self.frames = frames
         self.index = -1
-        self.lane_lengths = lane_lengths or dict.fromkeys(LANES, 195.0)
-        self.lane_speeds = lane_speeds or dict.fromkeys(LANES, 10.0)
+        self.lane_lengths = lane_lengths or dict.fromkeys(STAGE1_LANES, 195.0)
+        self.lane_speeds = lane_speeds or dict.fromkeys(STAGE1_LANES, 10.0)
         self.car_speeds = car_speeds or {}
         self.car_lengths = car_lengths or {}
         self.calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
@@ -364,18 +365,18 @@ def random_connection(rng: random.Random) -> MockConnection:
     edge, reach the outgoing edge sometimes exactly one car length in, and some leave the
     network early: from the incoming lane, from inside ``J``, or before clearing ``J``.
     """
-    lane_lengths = {lane: rng.choice((80.0, 150.5, 195.0, 260.0)) for lane in LANES}
-    lane_speeds = {lane: rng.choice((8.0, 10.0, 13.89, 16.5)) for lane in LANES}
+    lane_lengths = {lane: rng.choice((80.0, 150.5, 195.0, 260.0)) for lane in STAGE1_LANES}
+    lane_speeds = {lane: rng.choice((8.0, 10.0, 13.89, 16.5)) for lane in STAGE1_LANES}
     car_speeds: dict[str, float] = {}
     car_lengths: dict[str, float] = {}
-    approach: dict[str, list[str]] = {lane: [] for lane in LANES}  # front first
+    approach: dict[str, list[str]] = {lane: [] for lane in STAGE1_LANES}  # front first
     positions: dict[str, float] = {}  # cars on their incoming lane
     beyond: dict[str, tuple[str, float]] = {}  # cars inside J or on their outgoing edge
     frames: list[SimFrame] = []
     time = 0.0
     for _ in range(30):
         time = round(time + rng.choice((0.1, 0.5, 1.0, 3.0)), 6)
-        for lane in LANES:
+        for lane in STAGE1_LANES:
             length, outgoing = lane_lengths[lane], OUTGOING_EDGES[lane]
             for veh in [veh for veh in beyond if veh[0] == lane]:
                 road, pos = beyond[veh]
@@ -419,7 +420,7 @@ def random_connection(rng: random.Random) -> MockConnection:
             SimFrame(
                 time,
                 cars,
-                halting={lane: rng.randint(0, 3) for lane in LANES},
+                halting={lane: rng.randint(0, 3) for lane in STAGE1_LANES},
                 collisions=rng.choice((0, 0, 0, 1, 2)),
                 teleports=rng.choice((0, 0, 0, 1)),
                 min_expected=rng.randint(0, 4),
@@ -452,7 +453,7 @@ class SpecOracle:
     def update(self, frame: SimFrame) -> None:
         """Apply detection (step 4), then junction entry and exit (step 5), for ``frame``."""
         conn = self.conn
-        for lane in LANES:
+        for lane in STAGE1_LANES:
             cars = frame.cars.items()
             on_lane = [(pos, veh) for veh, (road, pos) in cars if road == INCOMING_EDGES[lane]]
             for pos, veh in sorted(on_lane, reverse=True):  # front to back
@@ -535,11 +536,12 @@ def test_random_runs_match_the_spec_step_by_step(
     with env:
         lane_lengths = env.lane_lengths
         assert lane_lengths == conn.lane_lengths
-        lane_lengths.update(dict.fromkeys(LANES, 1.0))  # a copy: the env keeps its own lengths
+        # a copy: the env keeps its own lengths
+        lane_lengths.update(dict.fromkeys(STAGE1_LANES, 1.0))
         for frame in conn.frames:
             info = env.step()
             oracle.update(frame)
-            queues = {lane: frame.halting[lane] for lane in LANES}
+            queues = {lane: frame.halting[lane] for lane in STAGE1_LANES}
             counts = (frame.collisions, frame.teleports, frame.min_expected)
             assert info == StepInfo(frame.time, queues, *counts)
             waiting = env.waiting_vehicles()
@@ -551,7 +553,7 @@ def test_random_runs_match_the_spec_step_by_step(
                 assert vehicle.arrival_time == pytest.approx(car.arrival_time, abs=1e-9)
             assert env.junction_vehicles() == oracle.junction(), (seed, frame.time)
             arrivals = {record.id: record.arrival_time for record in env.vehicle_records()}
-            for lane in LANES:
+            for lane in STAGE1_LANES:
                 cars = frame.cars.items()
                 on_lane = [(pos, v) for v, (road, pos) in cars if road == INCOMING_EDGES[lane]]
                 front_to_back = [arrivals[v] for _, v in sorted(on_lane, reverse=True)]
@@ -578,7 +580,7 @@ def test_random_runs_match_the_spec_step_by_step(
         actual = (record.lane, record.movement, record.crossing_time)
         assert (*actual, record.entry_time, record.exit_time) == expected, (seed, record)
         assert record.arrival_time == pytest.approx(car.arrival_time, abs=1e-9)
-    samples = [(f.time, lane, f.halting[lane]) for f in conn.frames for lane in LANES]
+    samples = [(f.time, lane, f.halting[lane]) for f in conn.frames for lane in STAGE1_LANES]
     assert env.queue_records() == samples
     totals = (sum(f.collisions for f in conn.frames), sum(f.teleports for f in conn.frames))
     assert (env.total_collisions, env.total_teleports) == totals
@@ -781,10 +783,87 @@ def test_start_finds_traci_in_sumo_home_tools_or_raises_an_install_hint(
     env.start()
     try:
         assert env.is_running
-        assert env.lane_lengths == dict.fromkeys(LANES, 120.0)
+        assert env.lane_lengths == dict.fromkeys(STAGE1_LANES, 120.0)
         assert sys.modules["traci"].started  # SUMO launched by the traci of $SUMO_HOME/tools
     finally:
         env.close()
+
+
+class TwoWayConnection(MockConnection):
+    """A ``MockConnection`` of a two-way network, one car per manoeuvre.
+
+    The car of ``(lane, movement)`` is called ``"<lane>_<movement>"``. Its manoeuvre has its
+    own speed limit inside ``J`` (``turn_speeds``) and the car its own ``decels``.
+    """
+
+    def __init__(self, frames: list[SimFrame]) -> None:
+        """Lanes of 195 m and 10 m/s; every turn speed and deceleration is different."""
+        super().__init__(frames, dict.fromkeys(LANES, 195.0), dict.fromkeys(LANES, 10.0))
+        self.turn_speeds = {pair: 3.0 + 0.5 * i for i, pair in enumerate(EXIT_EDGES)}
+        self.decels = {f"{lane}_{m}": 2.0 + 0.3 * i for i, (lane, m) in enumerate(EXIT_EDGES)}
+
+    def call(self, name: str, *args: object, **kwargs: object) -> object:
+        """Answer the three calls of a two-way run, and the speed of the lanes inside ``J``."""
+        arg = str(args[0]) if args else ""
+        if name == "lane.getLinks":
+            lane = LANE_OF_LANE_ID[arg]
+            exits = {m: edge for (label, m), edge in EXIT_EDGES.items() if label == lane}
+            return tuple(
+                (f"{edge}_0", True, True, True, f":{JUNCTION_ID}_{lane}{m}_0", "M", m[0], 9.0)
+                for m, edge in exits.items()
+            )
+        if name == "lane.getMaxSpeed" and arg.startswith(":"):
+            internal = {f":{JUNCTION_ID}_{lane}{m}_0": (lane, m) for lane, m in EXIT_EDGES}
+            return self.turn_speeds[internal[arg]]
+        if name == "vehicle.getRoute":
+            lane, _, movement = arg.partition("_")
+            return (INCOMING_EDGES[lane], EXIT_EDGES[(lane, movement)])
+        if name == "vehicle.getDecel":
+            return self.decels[arg]
+        return super().call(name, *args, **kwargs)
+
+
+def test_two_way_waiting_vehicles_give_the_optimizer_every_lane_and_movement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Risk: the optimizer gets wrong or missing cars although ``vehicle_records()`` is right.
+
+    The SUMO test of the ticket checks only the records. It still passes if
+    ``waiting_vehicles()`` calls every car ``"straight"``, or leaves out lanes ``R`` and ``D``
+    (they are then never held): the controller would release conflicting cars together. It
+    also uses one ``decel``, so a hardcoded 4.5 goes unnoticed. Here, for the 12 manoeuvres,
+    lane, movement and arrival time must follow the spec in ``waiting_vehicles()``, and the
+    car stays in ``junction_vehicles()`` until its rear bumper is on its own exit edge.
+    """
+    cars = {f"{lane}_{movement}": (lane, movement) for lane, movement in EXIT_EDGES}
+    positions = dict(zip(cars, (150.0, 149.5, 80.0) * len(LANES), strict=True))
+    exits = {veh: EXIT_EDGES[pair] for veh, pair in cars.items()}
+    halting = {"L": 0, "R": 1, "U": 2, "D": 3}
+    frames = [
+        SimFrame(1.0, {v: (INCOMING_EDGES[cars[v][0]], positions[v]) for v in cars}, halting),
+        SimFrame(2.0, {v: (f":{JUNCTION_ID}_{i}", 1.0) for i, v in enumerate(cars)}),
+        SimFrame(3.0, {v: (edge, 4.9) for v, edge in exits.items()}),
+        SimFrame(4.0, {v: (edge, 5.0) for v, edge in exits.items()}),
+    ]
+    conn = TwoWayConnection(frames)
+    arrivals: dict[str, float] = {}
+    for lane in LANES:
+        previous = -math.inf
+        for veh in [v for v in cars if cars[v][0] == lane]:  # front to back
+            lost = (10.0 - conn.turn_speeds[cars[veh]]) ** 2 / (2 * conn.decels[veh] * 10.0)
+            raw = 1.0 + (195.0 - positions[veh]) / 10.0 + lost
+            arrivals[veh] = previous = max(raw, previous + ARRIVAL_STEP)
+
+    with mock_env(monkeypatch, tmp_path, conn, two_way=True) as env:
+        assert env.step().queue_lengths == halting
+        waiting = {v.id: v for v in env.waiting_vehicles()}
+        assert {veh: (v.lane, v.movement) for veh, v in waiting.items()} == cars
+        assert {veh: v.arrival_time for veh, v in waiting.items()} == pytest.approx(arrivals)
+        inside = []
+        for _ in frames[1:]:
+            env.step()
+            inside.append(env.junction_vehicles())
+    assert inside == [sorted(cars), sorted(cars), []]
 
 
 def _sumo_installed() -> bool:

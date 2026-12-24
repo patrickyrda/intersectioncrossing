@@ -481,8 +481,9 @@ With SUMO installed (`@pytest.mark.sumo`):
     connections (0 turnarounds) for both `junction_type="priority"` and
     `junction_type="traffic_light"`;
   - for both junction types, SUMO's generated `request/@foes` bitmasks on `J`
-    match `aim.compatibility.conflicts` on all 54 **different-lane** manoeuvre
-    pairs (0 mismatches). The 12 same-lane pairs are skipped (SUMO never marks
+    match `aim.compatibility.COMPATIBLE_PAIRS` on all 54 **different-lane**
+    manoeuvre pairs: two connections are foes exactly when their pair is not in
+    the table (0 mismatches). The 12 same-lane pairs are skipped (SUMO never marks
     them as foes; see
     [Junction radius and SUMO compatibility check](#connections-and-routes)).
     To map a request index to its manoeuvre: request `k` belongs to the

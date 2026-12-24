@@ -1,10 +1,11 @@
 # Traffic-light baseline
 
 The reference model required by the methodology (and promised in Deliverable 1):
-the same stage-1 scenario, but junction `J` is controlled by a classic
+the same scenario, but junction `J` is controlled by a classic
 fixed-time traffic light instead of our controller. It writes the same raw logs
 as FCFS, GA and hybrid, with `method = "traffic_lights"`, so every KPI of
-[kpis.md](kpis.md) compares one to one. Stage 1 only. Builds on
+[kpis.md](kpis.md) compares one to one. Covers Stage 2 (two-way roads) and
+Stage 1 (one-way roads): `run_baseline` is the same for both. Builds on
 [sumo_network.md](sumo_network.md), [sumo_env.md](sumo_env.md),
 [controller.md](controller.md) (`RunResult`, `save_run_logs`, `MAX_STEPS`) and
 [kpis.md](kpis.md). It only uses what these specs already define: no other spec
@@ -16,15 +17,27 @@ Launching a run from the command line belongs to the run script spec, which
 calls `run_baseline` for `--method traffic_lights`.
 
 ## What the light does
-- Junction `J` is built with `NetworkConfig(junction_type="traffic_light")`
-  (already allowed by [sumo_network.md](sumo_network.md)). `netconvert` gives
-  it SUMO's default fixed-time program: a 90 s cycle, the green time split
-  equally between the two approaches, a yellow after each green, no all-red
-  phase. No `netconvert` option is passed, so `build_network` is used as it is.
+- Junction `J` is built with `NetworkConfig(junction_type="traffic_light")`, plus
+  `two_way=True` for two-way roads ([sumo_network.md](sumo_network.md)).
+  `netconvert` gives it SUMO's default fixed-time program: a 90 s cycle, the green
+  time split equally in two, a yellow after each green, no all-red phase. No
+  `netconvert` option is passed, so `build_network` is used as it is.
+- On one-way roads, `L` and `U` take turns. On two-way roads, the two opposite lanes
+  are green together and all three movements are allowed:
+
+  | Phase | Duration (s) | Green | Yellow |
+  |---|---|---|---|
+  | 1 | 42 | `U` and `D` | |
+  | 2 | 3 | | `U` and `D` |
+  | 3 | 42 | `L` and `R` | |
+  | 4 | 3 | | `L` and `R` |
+
+  A car turning left must give way to the oncoming cars (SUMO's normal rule); there
+  is no separate phase for left turns.
 - Cars obey the light with SUMO's normal driving rules: the environment uses
-  `SumoEnvConfig(disable_right_of_way=False)`. Nothing is held, released or
-  planned.
-- Same scenarios as our methods (same `generate_batch` seeds and demands) and
+  `SumoEnvConfig(disable_right_of_way=False)`, with the same `two_way` as the
+  network. Nothing is held, released or planned.
+- Same scenarios as our methods (same `generate_batch` seeds, demands and `two_way`) and
   the same `arrival_time` (free-flow estimate at detection), so `waiting_time`
   means the same thing for every method.
 - Decision: fixed-time only for now. An actuated light or another cycle length
@@ -80,21 +93,23 @@ With SUMO (`@pytest.mark.sumo`):
   ends with `collisions == 0`, `teleports == 0` and every car with `entry_time`
   and `exit_time`; `save_run_logs` then writes the four files, with
   `"method": "traffic_lights"` in `run.json`.
+- The same two properties hold with `two_way=True` (network, `generate_batch`,
+  `write_routes` and `SumoEnvConfig`), and the program has the four phases above.
 
 ## Suggested tickets
-1. Baseline: `run_baseline` and its tests.
-   Files: `src/aim/trafficlight_baseline.py`, `tests/test_trafficlight_baseline.py`.
-   Depends on: T13 (#29), T14 (#30), T16 (#32), T17 (#33, `RunResult`,
-   `MAX_STEPS`), T18 (#34, `save_run_logs`).
+`run_baseline` already exists and does not change. For Stage 2:
+1. The two-way SUMO test. Small enough to be part of the ticket of
+   [run.md](run.md).
+   Files: `tests/test_trafficlight_baseline.py`.
+   Depends on: the two-way network ([sumo_network.md](sumo_network.md)), generator
+   ([dataset.md](dataset.md)) and `SumoEnv` ([sumo_env.md](sumo_env.md)).
 
 ## Not in this spec
 - An actuated light or other timings: a `sumo_network` update, only if step 2
   asks for it.
 - One command for every method (`--method fcfs | ga | hybrid | traffic_lights`):
-  the run script spec. For `traffic_lights` it builds the network with
+  [run.md](run.md). For `traffic_lights` it builds the network with
   `junction_type="traffic_light"`, uses `disable_right_of_way=False` and calls
-  `run_baseline`; its `run_id` must contain the demand (e.g.
-  `traffic_lights-r0.2-s3`), so runs with the same seed at different demands
-  never overwrite each other.
+  `run_baseline` with the `run_id` defined there.
 - Comparing the methods (statistics, tables, plots): `experiments.md`.
-- Lights for two-way roads or two intersections: stage 2 and 3 updates.
+- Lights for two intersections: stage 3 update.

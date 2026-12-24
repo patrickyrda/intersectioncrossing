@@ -4,9 +4,29 @@ import random
 
 import pytest
 
+from aim.brute_force import brute_force
 from aim.encoding import decode
-from aim.fitness import schedule
-from aim.model import Vehicle
+from aim.fitness import clearing_time, evaluate, schedule
+from aim.ga import run_ga
+from aim.model import LANES, MOVEMENTS, Vehicle
+
+# Compatible manoeuvres copied from the table of specs/compatibility.md, not imported from
+# aim.compatibility, so that a wrong conflict lookup in schedule cannot hide.
+# "Ls" = lane L, straight; "l" = left; "r" = right.
+SPEC_COMPATIBLE = {
+    "Ls": "Rs Rr Ur",
+    "Ll": "Ur Dr",
+    "Lr": "Rs Rr Ul Ur Ds Dl Dr",
+    "Rs": "Ls Lr Dr",
+    "Rl": "Ur Dr",
+    "Rr": "Ls Lr Us Ul Ur Dl Dr",
+    "Us": "Rr Ds Dr",
+    "Ul": "Lr Rr",
+    "Ur": "Ls Ll Lr Rl Rr Ds Dr",
+    "Ds": "Lr Us Ur",
+    "Dl": "Lr Rr",
+    "Dr": "Ll Lr Rs Rl Rr Us Ur",
+}
 
 
 def car(id: str, arrival: float, crossing: float = 2.0) -> Vehicle:
@@ -109,3 +129,64 @@ def test_release_strictly_increasing_and_exact_formula(seed: int) -> None:
         assert b.release_time > a.release_time
         expected = max(b.vehicle.arrival_time, a.release_time + gap)
         assert b.entry_time == pytest.approx(expected)
+
+
+def spec_times(order: list[Vehicle], switch: float) -> list[tuple[float, float]]:
+    """Own reference: (entry, release) per car, from every earlier car and the spec's table."""
+    times: list[tuple[float, float]] = []
+    for v in order:
+        bounds = [v.arrival_time]
+        for u, (_, release) in zip(order, times, strict=False):
+            if u.lane == v.lane:
+                bounds.append(release)
+            elif v.lane + v.movement[0] not in SPEC_COMPATIBLE[u.lane + u.movement[0]].split():
+                bounds.append(release + switch)
+        times.append((max(bounds), max(bounds) + v.crossing_time))
+    return times
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_long_stage2_orders_wait_for_far_back_cars(seed: int) -> None:
+    """Risk: a constraint from many cars back is lost by the O(n) bookkeeping.
+
+    Stronger than the author's random test: 15 to 30 cars instead of 8 at most (a schedule that
+    only looks at the last 6 cars passes theirs), some very slow cars, and the spec's own table.
+    """
+    rng = random.Random(seed)
+    order = [
+        Vehicle(
+            f"{lane}{i:02d}",
+            lane,
+            rng.choice(MOVEMENTS),
+            round(rng.uniform(0, 20), 2),
+            rng.choice([1.5, 2.0, 3.3, 25.0]),
+        )
+        for i, lane in enumerate(rng.choices(LANES, k=rng.randint(15, 30)))
+    ]
+    switch = rng.choice([0.0, 1.0, 2.7])
+    passages = schedule(order, switch)
+    expected = spec_times(order, switch)
+    assert [(p.entry_time, p.release_time) for p in passages] == expected
+    assert clearing_time(passages) == max(release for _, release in expected)
+
+
+@pytest.mark.parametrize("switch", [0.0, 1.0, 50.0])
+def test_pairwise_compatible_cars_never_wait(switch: float) -> None:
+    """Risk: compatible cars still delayed, or switch_time paid without a conflict."""
+    names = {"s": "straight", "l": "left", "r": "right"}
+    groups = [(a, b) for a, others in SPEC_COMPATIBLE.items() for b in others.split()]
+    for group in [*groups, ("Lr", "Rr", "Ur", "Dr")]:
+        order = [Vehicle(m, m[0], names[m[1]], 0.0, 5.0 - i) for i, m in enumerate(group)]
+        passages = schedule(order, switch)
+        assert [p.entry_time for p in passages] == [0.0] * len(group), group
+        assert clearing_time(passages) == 5.0
+
+
+def test_optimizers_group_compatible_cars() -> None:
+    """Risk: brute force or the GA cannot use parallel crossing through evaluate."""
+    # Two straight cars (2 s) per lane, all at t=0. L with R, and U with D, cross together:
+    # first pair of lanes 0-4, switch 1 s, second pair 5-9 -> 9. One car at a time needs 16 or more.
+    cars = [car(f"{lane}{i}", 0.0) for lane in LANES for i in (1, 2)]
+    assert evaluate("LRLRUDUD", cars) == 9.0
+    assert brute_force(cars).best_fitness == 9.0
+    assert run_ga(cars).best_fitness == 9.0

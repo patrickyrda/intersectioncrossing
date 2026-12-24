@@ -26,6 +26,8 @@ COLUMNS: tuple[str, ...] = (
     "n_cars",
     "arrival_rate",
     "crossing_time",
+    "two_way",
+    "movement_weights",
     "switch_time",
     "objective",
     "vehicles",
@@ -63,7 +65,11 @@ def make_record(
     arrival_rate: float,
     crossing_time: float,
     ga_config: GAConfig | None = None,
-    brute_force_max: int = 14,
+    brute_force_max: int | None = None,
+    two_way: bool = False,
+    straight: float = 1.0,
+    left: float = 1.0,
+    right: float = 1.0,
 ) -> dict[str, Any]:
     """Solve one instance with FCFS, the GA and brute force, and return one row.
 
@@ -79,12 +85,24 @@ def make_record(
         arrival_rate: Generator parameter, stored as is.
         crossing_time: Generator parameter, stored as is.
         ga_config: GA configuration; ``None`` uses ``GAConfig()``.
-        brute_force_max: Largest number of cars solved by brute force.
+        brute_force_max: Largest number of cars solved by brute force; ``None``
+            means 14 on one-way roads and 10 on two-way roads, where there are
+            many more possible orders.
+        two_way: Generator parameter, stored as is.
+        straight: Generator parameter, stored as is in ``movement_weights``.
+        left: Same as ``straight``.
+        right: Same as ``straight``.
 
     Returns:
         A plain dict with the columns of the spec table, in order.
+
+    Raises:
+        ValueError: If a given ``brute_force_max`` lets through an instance with
+            too many codes for ``brute_force``.
     """
     config = dataclasses.replace(GAConfig() if ga_config is None else ga_config, seed=seed)
+    if brute_force_max is None:
+        brute_force_max = 10 if two_way else 14
 
     fcfs_code = fcfs(vehicles)
     fcfs_fitness = evaluate(fcfs_code, vehicles, config.objective, config.switch_time)
@@ -106,6 +124,8 @@ def make_record(
         "n_cars": len(vehicles),
         "arrival_rate": float(arrival_rate),
         "crossing_time": float(crossing_time),
+        "two_way": two_way,
+        "movement_weights": {"straight": straight, "left": left, "right": right},
         "switch_time": config.switch_time,
         "objective": config.objective,
         "vehicles": [dataclasses.asdict(v) for v in decode(fcfs_code, vehicles)],
@@ -133,7 +153,11 @@ def build_dataset(
     arrival_rate: float = 0.2,
     crossing_time: float = 2.0,
     ga_config: GAConfig | None = None,
-    brute_force_max: int = 14,
+    brute_force_max: int | None = None,
+    two_way: bool = False,
+    straight: float = 1.0,
+    left: float = 1.0,
+    right: float = 1.0,
 ) -> pd.DataFrame:
     """Generate and solve ``n_instances`` random instances, one table row each.
 
@@ -148,14 +172,20 @@ def build_dataset(
         arrival_rate: Generator parameter, passed to ``generate_batch``.
         crossing_time: Generator parameter, passed to ``generate_batch``.
         ga_config: GA configuration given to ``make_record``.
-        brute_force_max: Largest number of cars solved by brute force.
+        brute_force_max: Largest number of cars solved by brute force, given to
+            ``make_record`` (``None``: 14 on one-way roads, 10 on two-way roads).
+        two_way: Generator parameter, passed to ``generate_batch``.
+        straight: Generator parameter, passed to ``generate_batch``.
+        left: Generator parameter, passed to ``generate_batch``.
+        right: Generator parameter, passed to ``generate_batch``.
 
     Returns:
         A DataFrame with one row per instance and the columns ``COLUMNS``,
         in order (no row but the same columns when ``n_instances`` is 0).
 
     Raises:
-        ValueError: If ``n_instances`` or ``n_cars_range`` is invalid.
+        ValueError: If ``n_instances`` or ``n_cars_range`` is invalid, or if
+            ``generate_batch`` or ``make_record`` raises it.
     """
     if n_instances < 0:
         raise ValueError(f"n_instances must be >= 0, got {n_instances!r}")
@@ -168,9 +198,22 @@ def build_dataset(
     for i in range(n_instances):
         seed = first_seed + i
         n_cars = low + i % n_sizes
-        vehicles = generate_batch(n_cars, seed, arrival_rate, crossing_time)
+        vehicles = generate_batch(
+            n_cars, seed, arrival_rate, crossing_time, two_way, straight, left, right
+        )
         rows.append(
-            make_record(vehicles, seed, arrival_rate, crossing_time, ga_config, brute_force_max)
+            make_record(
+                vehicles,
+                seed,
+                arrival_rate,
+                crossing_time,
+                ga_config,
+                brute_force_max,
+                two_way,
+                straight,
+                left,
+                right,
+            )
         )
     return pd.DataFrame(rows, columns=list(COLUMNS))
 

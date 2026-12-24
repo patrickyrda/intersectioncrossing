@@ -9,6 +9,7 @@ import importlib
 import importlib.abc
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +103,23 @@ def test_compute_calibration_worked_example() -> None:
         "n_crossing_samples",
         "n_switch_samples",
     }
+
+
+def test_compute_calibration_two_way_worked_example() -> None:
+    """T38 AC1: each car is paired with its front car, not with a compatible previous entry."""
+    run = [
+        _row("L1", "L", 10.0, 10.0),
+        replace(_row("R1", "R", 11.0, 11.0), movement="right"),  # compatible with L1 and U1
+        _row("U1", "U", 10.5, 14.0),  # front car L1: switch gap = 4.0
+        replace(_row("U2", "U", 12.0, 16.2), movement="left"),  # same_lane gap = 2.2
+    ]
+
+    result = compute_calibration([run], min_waiting_time=0.3, min_samples=1)
+
+    assert result["crossing_time"] == pytest.approx(2.2, abs=1e-9)
+    assert result["switch_time"] == pytest.approx(1.8, abs=1e-9)
+    assert result["n_crossing_samples"] == 1
+    assert result["n_switch_samples"] == 1
 
 
 # --- Behavior and properties -------------------------------------------------
