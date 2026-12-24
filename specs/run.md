@@ -36,8 +36,9 @@ with `"two_way-"` in front when `two_way` is `True`:
 | the first one with the placeholder values (2.0 and 1.0) | `ga-r0.2-n60-ct2-st1-s3` |
 
 - Two runs that differ in any input of `run_one` except `gui` (which only opens the
-  window) never overwrite each other. In particular, a new calibration keeps the runs
-  made with the old values.
+  window) and `record_snapshots` (which only logs per-replan snapshots) never
+  overwrite each other. In particular, a new calibration keeps the runs made with
+  the old values.
 - `:g` writes the times without rounding noise (`0.6499999999999999` gives `0.65`).
 - The rule is the same for `"traffic_lights"`, although a light does not use the two
   times.
@@ -45,20 +46,24 @@ with `"two_way-"` in front when `two_way` is `True`:
 ## `run_one`
 In `src/aim/runner.py`:
 
-`run_one(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, two_way: bool = False) -> RunResult`
-1. `run_id` as above; the scenario goes to `sumo/runs/<run_id>/`.
-2. Builds it: `build_network(dir, NetworkConfig(junction_type=..., two_way=two_way))`,
+`run_one(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, two_way: bool = False, record_snapshots: bool = False) -> RunResult`
+1. Validates `method` (in `RUN_METHODS`) and `record_snapshots` (must be a `bool`,
+   and cannot be `True` when `method == "traffic_lights"`, else `ValueError`
+   naming `record_snapshots`) before building anything.
+2. `run_id` as above; the scenario goes to `sumo/runs/<run_id>/`.
+3. Builds it: `build_network(dir, NetworkConfig(junction_type=..., two_way=two_way))`,
    `write_routes(generate_batch(n_cars, seed, arrival_rate, two_way=two_way), dir / "crossing.rou.xml", two_way=two_way)`,
    `write_sumocfg(net, rou, dir / "crossing.sumocfg")`.
-3. Inside `with SumoEnv(SumoEnvConfig(sumocfg=..., gui=gui, crossing_time=crossing_time, disable_right_of_way=..., seed=seed, two_way=two_way)) as env:`
-   runs `run_controller(env, ControllerConfig(method=method, switch_time=switch_time, seed=seed, arrival_rate=arrival_rate, run_id=run_id))`
+4. Inside `with SumoEnv(SumoEnvConfig(sumocfg=..., gui=gui, crossing_time=crossing_time, disable_right_of_way=..., seed=seed, two_way=two_way)) as env:`
+   runs `run_controller(env, ControllerConfig(method=method, switch_time=switch_time, seed=seed, arrival_rate=arrival_rate, run_id=run_id, record_snapshots=record_snapshots, two_way=two_way))`
    for our methods, or `run_baseline(env, seed=seed, arrival_rate=arrival_rate, run_id=run_id)`
    ([baseline_lights.md](baseline_lights.md), `src/aim/trafficlight_baseline.py`).
-4. `save_run_logs(result, "sumo_output")` (logs in `sumo_output/<run_id>/`)
-   and returns `result`.
+5. `save_run_logs(result, "sumo_output")` (logs in `sumo_output/<run_id>/`, plus
+   `snapshots.jsonl` when `record_snapshots=True`) and returns `result`.
 
 `two_way` is set here only, so the network, the cars and the environment always
-agree. `run_controller` and `run_baseline` do not take it: they only see `env`.
+agree. `run_controller` receives `two_way` only as metadata for `run.json` (it
+never alters controller logic), and `run_baseline` does not take it.
 
 On two-way roads the three movements are equally likely (the default weights of
 [generate_batch](dataset.md)).
@@ -82,7 +87,10 @@ in the result and the logs.
   | with `--two-way` | `CALIBRATION_TWO_WAY_PATH` (`results/calibration_two_way.json`) |
 
   Both constants are in `src/aim/calibration.py`;
-- `--gui`: open `sumo-gui` to watch the run (passed to `run_one(gui=True)`).
+- `--gui`: open `sumo-gui` to watch the run (passed to `run_one(gui=True)`);
+- `--record-snapshots`: record per-replan snapshots into `snapshots.jsonl`
+  (passed to `run_one(record_snapshots=True)`; see
+  [snapshot_dataset.md](snapshot_dataset.md)).
 
 It calls `run_one`, then prints a short summary and returns `0`:
 ```
@@ -115,6 +123,11 @@ two-way roads, with other cars and the values of the other file.
 - With `run_one` and `load_calibration` replaced by fakes, `--two-way` passes
   `two_way=True` and reads `CALIBRATION_TWO_WAY_PATH`; without it, `two_way=False` and
   `CALIBRATION_PATH` (no SUMO needed).
+- `record_snapshots=True` with `method="traffic_lights"` raises `ValueError`
+  naming `record_snapshots` before building anything; for controller methods it
+  forwards `record_snapshots=True` and `two_way` to `ControllerConfig` without
+  changing `run_id`, and `--record-snapshots` forwards `record_snapshots=True`
+  (no SUMO needed).
 
 ## Suggested ticket
 `run_one` and the command line already exist for one-way roads. For Stage 2:
@@ -139,3 +152,5 @@ two-way roads, with other cars and the values of the other file.
 - Measuring the two-way values and writing `results/calibration_two_way.json`:
   Stage-2 update of [calibration.md](calibration.md).
 - Seq2Seq as a method, two intersections: later updates.
+- Batch snapshot collection and offline labelling for Seq2Seq:
+  [snapshot_dataset.md](snapshot_dataset.md).
