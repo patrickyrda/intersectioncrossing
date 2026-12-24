@@ -21,6 +21,8 @@ COLUMNS: list[str] = [
     "n_cars",
     "arrival_rate",
     "crossing_time",
+    "two_way",
+    "movement_weights",
     "switch_time",
     "objective",
     "vehicles",
@@ -197,6 +199,13 @@ def test_make_record_is_reproducible() -> None:
     assert first == second
 
 
+def test_make_record_stores_the_one_way_defaults() -> None:
+    """Without the new parameters, a row stores two_way False and three weights of 1.0."""
+    row = make_record(example_cars(), seed=7, arrival_rate=0.2, crossing_time=2.0)
+    assert row["two_way"] is False
+    assert row["movement_weights"] == {"straight": 1.0, "left": 1.0, "right": 1.0}
+
+
 SMALL = GAConfig(pop_size=6, generations=5, patience=None)
 """A small GA config so the table tests stay fast."""
 
@@ -338,3 +347,31 @@ def test_build_dataset_rows_are_make_record_of_generate_batch(
                 assert pd.isna(row[column]), column
             else:
                 assert row[column] == want, column
+
+
+def test_build_dataset_two_way_rows_regenerate_their_cars_and_solve_up_to_10() -> None:
+    """Two-way rows store the parameters that give their cars again; 10 cars solved, 11 not."""
+    df = build_dataset(
+        2,
+        n_cars_range=(10, 11),
+        ga_config=SMALL,
+        two_way=True,
+        straight=2.0,
+        left=1.0,
+        right=0.0,
+    )
+    rows = df.to_dict("records")
+    for row in rows:
+        assert row["two_way"] is True
+        assert row["movement_weights"] == {"straight": 2.0, "left": 1.0, "right": 0.0}
+        again = generate_batch(
+            row["n_cars"],
+            row["seed"],
+            row["arrival_rate"],
+            row["crossing_time"],
+            row["two_way"],
+            **row["movement_weights"],
+        )
+        assert [Vehicle(**v) for v in row["vehicles"]] == again
+    assert [row["n_cars"] for row in rows] == [10, 11]
+    assert [pd.isna(row["optimal_code"]) for row in rows] == [False, True]
