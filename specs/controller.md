@@ -1,28 +1,34 @@
 # Controller: passing-order loop and raw KPI logs
 
-Runs FCFS, the GA or the hybrid (brute force on small snapshots, GA otherwise)
-on live snapshots from `SumoEnv`, enforces the
+Runs FCFS, the GA, the hybrid (brute force on small snapshots, GA otherwise)
+or Seq2Seq on live snapshots from `SumoEnv`, enforces the
 chosen passing order with zero collisions, and writes the raw KPI logs required
 by [kpis.md](kpis.md) to `sumo_output/`. Covers Stage 2 (two-way roads, where
 compatible cars cross together) and Stage 1 (one-way roads). The controller needs
 no `two_way` setting: each car carries its lane and movement, which is enough to
 know who conflicts. Builds on [model.md](model.md), [encoding.md](encoding.md),
 [compatibility.md](compatibility.md), [fitness.md](fitness.md), [ga.md](ga.md),
-[brute_force.md](brute_force.md), [kpis.md](kpis.md) and
-[sumo_env.md](sumo_env.md).
+[brute_force.md](brute_force.md), [seq2seq.md](seq2seq.md), [kpis.md](kpis.md)
+and [sumo_env.md](sumo_env.md).
 
-All code lives in `src/aim/controller.py`. It never imports `traci`: it talks
-to SUMO exclusively through `SumoEnv`'s public methods, so the control loop can
-be unit-tested with a fake environment without SUMO installed.
+All code lives in `src/aim/controller.py`. It never imports `traci` or `torch`:
+it talks to SUMO exclusively through `SumoEnv`'s public methods and to Seq2Seq
+through an injected `Seq2SeqPredictorFn` callable, so the control loop can be
+unit-tested with a fake environment and fake predictor without SUMO or PyTorch
+installed.
 
 ## Constants and configuration
 In `src/aim/controller.py`:
 
-- `METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid")` (how a run solves its
-  snapshots; pure brute force is not a live method, see
+- `METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid", "seq2seq")` (how a run
+  solves its snapshots; pure brute force is not a live method, see
   [Snapshot solver](#snapshot-solver))
-- `SOLVERS: tuple[str, ...] = ("fcfs", "ga", "brute_force")` (the algorithm
-  that actually made one decision: the values of `DecisionRecord.solver`)
+- `SOLVERS: tuple[str, ...] = ("fcfs", "ga", "brute_force", "seq2seq")` (the
+  algorithm that actually made one decision: the values of
+  `DecisionRecord.solver`)
+- `Seq2SeqPredictorFn = Callable[[list[Vehicle], float], str]` (callable taking
+  `(ready, switch_time)` and returning a passing-order code; keeps
+  `controller.py` free of any `torch` import)
 - `HYBRID_MAX_CODES: int = 10_000` (largest `count_codes(snapshot)` that
   `"hybrid"` solves exactly with brute force; at about 35-40 microseconds per
   code this keeps a brute-force decision around 0.4 s at most, and it covers every
@@ -42,7 +48,7 @@ naming the field (in `__post_init__`):
 
 | Field | Type | Default | Meaning | Rule |
 |---|---|---|---|---|
-| `method` | `str` | `"fcfs"` | how each snapshot is solved: `"fcfs"`, `"ga"`, or `"hybrid"` (brute force when `count_codes(snapshot) <= hybrid_max_codes`, GA otherwise) | in `METHODS` |
+| `method` | `str` | `"fcfs"` | how each snapshot is solved: `"fcfs"`, `"ga"`, `"hybrid"` (brute force when `count_codes(snapshot) <= hybrid_max_codes`, GA otherwise), or `"seq2seq"` | in `METHODS` |
 | `objective` | `str` | `"clearing_time"` | objective passed to GA / brute force | in `OBJECTIVES` |
 | `switch_time` | `float` | `SWITCH_TIME` (`1.0`) | switch time passed to `schedule`, GA and brute force (s) | finite and `>= 0` |
 | `seed` | `int` | `0` | base seed (GA replan `k` uses `seed + k`; stored in the run log) | `int` |
@@ -55,6 +61,8 @@ naming the field (in `__post_init__`):
 | `arrival_rate` | `float \| None` | `None` | demand metadata (veh/s/lane) copied into the run log | `None`, or finite and `> 0` |
 | `record_snapshots` | `bool` | `False` | record one `SnapshotRecord` per replan at step 6 ([snapshot_dataset.md](snapshot_dataset.md)); never alters decisions, release timing or RNG state | `bool` |
 | `two_way` | `bool \| None` | `None` | network-mode metadata copied into `RunResult` and `run.json` (never alters controller logic) | `None` or `bool` |
+| `seq2seq_predictor` | `Seq2SeqPredictorFn \| None` | `None` | callable `(ready, switch_time) -> code` used when `method == "seq2seq"`; never serialized into `RunResult` or `run.json` ([seq2seq.md](seq2seq.md)) | required callable when `method == "seq2seq"`, else `None` or callable |
+| `seq2seq_model_id` | `str \| None` | `None` | checkpoint identifier metadata copied into `RunResult` and `run.json` | `None`, or non-empty `str` with no `/` or `\` |
 
 ## Result and log records
 All four are frozen dataclasses in `src/aim/controller.py`, matching the raw
@@ -102,7 +110,7 @@ log schema of [kpis.md](kpis.md#raw-data-sumo-must-log) and
 | Field | Type | Meaning |
 |---|---|---|
 | `run_id` | `str` | effective run identifier |
-| `method` | `str` | `"fcfs"`, `"ga"` or `"hybrid"` |
+| `method` | `str` | `"fcfs"`, `"ga"`, `"hybrid"` or `"seq2seq"` |
 | `seed` | `int` | base seed from `ControllerConfig` |
 | `arrival_rate` | `float \| None` | metadata from `ControllerConfig` |
 | `n_vehicles` | `int` | `len(vehicle_log)` |
@@ -119,6 +127,7 @@ log schema of [kpis.md](kpis.md#raw-data-sumo-must-log) and
 | `decision_log` | `list[DecisionRecord]` | one row per optimizer call, in chronological order |
 | `two_way` | `bool \| None` | network-mode metadata from `ControllerConfig` (default `None`) |
 | `snapshot_log` | `list[SnapshotRecord]` | one record per replan when `record_snapshots=True`, else `[]` (default empty list via `field(default_factory=list)`) |
+| `seq2seq_model_id` | `str \| None` | Seq2Seq checkpoint identifier metadata from `ControllerConfig` (default `None`; only this string is serialized in `run.json`, never the callable `seq2seq_predictor`) |
 
 ## Ready times
 In `src/aim/controller.py`:
@@ -185,7 +194,8 @@ optimize the real situation (`ready`); `order` is decoded on `ready`.
    - `"fcfs"` → `"fcfs"`;
    - `"ga"` → `"ga"`;
    - `"hybrid"` → `"brute_force"` if `count_codes(vehicles) <= config.hybrid_max_codes`
-     ([brute_force.md](brute_force.md)), else `"ga"`.
+     ([brute_force.md](brute_force.md)), else `"ga"`;
+   - `"seq2seq"` → `"seq2seq"`.
 2. If `vehicles` is empty, returns `("", solver, [], 0.0)` (an empty snapshot
    has 1 code, so `"hybrid"` picks `"brute_force"`).
 3. Validates `decision_index >= 0` (else `ValueError` naming `decision_index`),
@@ -195,8 +205,15 @@ optimize the real situation (`ready`); `order` is decoded on `ready`.
    - `"fcfs"`: `code = fcfs(vehicles)`.
    - `"ga"`: builds `eff = dataclasses.replace(config.ga_config or GAConfig(), objective=config.objective, switch_time=config.switch_time, seed=config.seed + decision_index)` and runs `code = run_ga(ready, eff).best_code`.
    - `"brute_force"`: runs `code = brute_force(ready, objective=config.objective, switch_time=config.switch_time, max_codes=config.hybrid_max_codes).best_code`.
+   - `"seq2seq"`: runs `code = config.seq2seq_predictor(ready, config.switch_time)`
+     and decodes `order = decode(code, ready)`. If `decode` raises `ValueError`
+     (only possible with an unconstrained or buggy custom predictor), logs a
+     warning and falls back identically to the `"fcfs"` branch: `solver = "fcfs"`,
+     `code = fcfs(vehicles)` (on original `vehicles`), and
+     `order = decode(code, ready)`.
 5. Computes `decision_time_s = time.perf_counter() - t0`.
-6. Decodes `order = decode(code, ready)` and returns `(code, solver, order, decision_time_s)`.
+6. Decodes `order = decode(code, ready)` (if not already decoded above) and
+   returns `(code, solver, order, decision_time_s)`.
 
 Rules:
 - Never modifies `vehicles` or `ready`.
@@ -337,7 +354,7 @@ using only the Python standard library (`csv`, `json`):
 | `"vehicles"` | `<run_dir>/vehicles.csv` | `run_id,id,lane,movement,arrival_time,crossing_time,planned_entry_time,entry_time,exit_time` |
 | `"queues"` | `<run_dir>/queues.csv` | `run_id,time,lane,queue_length` |
 | `"decisions"` | `<run_dir>/decisions.csv` | `run_id,time,n_cars,solver,code,decision_time_s` |
-| `"run"` | `<run_dir>/run.json` | JSON object with `run_id`, `method`, `seed`, `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, `objective`, `switch_time`, `crossing_time`, `ga_config` |
+| `"run"` | `<run_dir>/run.json` | JSON object with `run_id`, `method`, `seed`, `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, `objective`, `switch_time`, `crossing_time`, `ga_config`, `seq2seq_model_id` (only `seq2seq_model_id` is serialized, never `seq2seq_predictor`) |
 | `"snapshots"` *(optional)* | `<run_dir>/snapshots.jsonl` | written **only** when `result.snapshot_log` is non-empty: one JSON object per `SnapshotRecord` ([snapshot_dataset.md](snapshot_dataset.md#1-raw-snapshots-recorded-during-sumo-runs)) |
 
 Rules:
@@ -454,6 +471,12 @@ Without SUMO installed (pure tests and a fake `SumoEnv`):
   `vehicle_log`, `queue_log` and `decision_log`, populates `snapshot_log` with
   one `SnapshotRecord` per decision, and `save_run_logs` also writes
   `snapshots.jsonl`.
+- With `method="seq2seq"` and a fake `seq2seq_predictor`, `solve_snapshot` and
+  `run_controller` run without PyTorch installed; if the predictor returns an
+  invalid code, `solve_snapshot` logs a warning and falls back identically to
+  the `"fcfs"` branch (`code == fcfs(vehicles)`, `solver == "fcfs"`, decoded on
+  `ready`). `run.json` records `seq2seq_model_id` and never serializes
+  `seq2seq_predictor`.
 
 With SUMO installed (`@pytest.mark.sumo`):
 - Running `run_controller` with `method="fcfs"`, `method="ga"` and
@@ -471,7 +494,8 @@ With SUMO installed (`@pytest.mark.sumo`):
 ## Storage and dependencies
 - Standard library only (`csv`, `dataclasses`, `json`, `math`, `pathlib`,
   `time`) plus existing `aim` modules (`model`, `encoding`, `compatibility`,
-  `fcfs`, `fitness`, `ga`, `brute_force`, `sumo_env`). No `traci` import and no `pandas` required.
+  `fcfs`, `fitness`, `ga`, `brute_force`, `sumo_env`). No `traci`, `torch` or
+  `pandas` import.
 - Raw logs go to `sumo_output/<run_id>/`, which is already ignored by git
   (`sumo_output/` in `.gitignore`).
 

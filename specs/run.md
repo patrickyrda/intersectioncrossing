@@ -17,23 +17,27 @@ The same `(n_cars, seed, arrival_rate, two_way)` always gives the same cars
 (`generate_batch`), so runs of different methods are paired. Only the setup
 differs:
 
-| | `"fcfs"`, `"ga"`, `"hybrid"` | `"traffic_lights"` |
+| | `"fcfs"`, `"ga"`, `"hybrid"`, `"seq2seq"` | `"traffic_lights"` |
 |---|---|---|
 | Junction type | `"priority"` | `"traffic_light"` |
 | `disable_right_of_way` | `True` | `False` |
 | Runs | `run_controller(env, ControllerConfig(method=..., switch_time=...))` | `run_baseline(env)` |
 
-All four methods run on both networks, one-way and two-way.
+All five methods run on both networks, one-way and two-way.
 
 ## `run_id`
 `run_id = f"{method}-r{arrival_rate}-n{n_cars}-ct{crossing_time:g}-st{switch_time:g}-s{seed}"`,
-with `"two_way-"` in front when `two_way` is `True`:
+with `"two_way-"` in front when `two_way` is `True`. For `method == "seq2seq"`,
+`model_id` (from `predictor.model_id`, see [seq2seq.md](seq2seq.md#5-training-and-checkpoint-persistence-lightweight-mlops))
+is inserted right after `"seq2seq-"`:
+`f"{prefix}seq2seq-{model_id}-r{arrival_rate}-n{n_cars}-ct{crossing_time:g}-st{switch_time:g}-s{seed}"`.
 
 | Run | `run_id` |
 |---|---|
 | GA, one-way, rate 0.2, 60 cars, `crossing_time` 1.75, `switch_time` 0.65, seed 3 | `ga-r0.2-n60-ct1.75-st0.65-s3` |
 | the same on two-way roads | `two_way-ga-r0.2-n60-ct1.75-st0.65-s3` |
 | the first one with the placeholder values (2.0 and 1.0) | `ga-r0.2-n60-ct2-st1-s3` |
+| Seq2Seq (`models/v1` or `models/v1/weights.pt`), two-way, rate 0.2, 60 cars, placeholders, seed 3 | `two_way-seq2seq-v1-r0.2-n60-ct2-st1-s3` |
 
 - Two runs that differ in any input of `run_one` except `gui` (which only opens the
   window) and `record_snapshots` (which only logs per-replan snapshots) never
@@ -46,19 +50,28 @@ with `"two_way-"` in front when `two_way` is `True`:
 ## `run_one`
 In `src/aim/runner.py`:
 
-`run_one(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, two_way: bool = False, record_snapshots: bool = False) -> RunResult`
-1. Validates `method` (in `RUN_METHODS`) and `record_snapshots` (must be a `bool`,
+`run_one(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, two_way: bool = False, record_snapshots: bool = False, model_path: str | Path | None = None) -> RunResult`
+1. Validates `method` (in `RUN_METHODS`), `record_snapshots` (must be a `bool`,
    and cannot be `True` when `method == "traffic_lights"`, else `ValueError`
-   naming `record_snapshots`) before building anything.
-2. `run_id` as above; the scenario goes to `sumo/runs/<run_id>/`.
-3. Builds it: `build_network(dir, NetworkConfig(junction_type=..., two_way=two_way))`,
+   naming `record_snapshots`), and `model_path` (required when
+   `method == "seq2seq"`, must be `None` when `method != "seq2seq"`, else
+   `ValueError` naming `model_path`) before building anything.
+2. When `method == "seq2seq"`: lazily imports `load_seq2seq_predictor` from
+   `aim.seq2seq` (so top-level `aim.runner` never imports `torch`) and loads
+   `predictor = load_seq2seq_predictor(model_path)`. Uses
+   `model_id = predictor.model_id` (not `Path(model_path).name`), so passing
+   `models/v1` or `models/v1/weights.pt` both produce `"v1"`.
+3. `run_id = make_run_id(..., model_id=model_id)` as above; the scenario goes
+   to `sumo/runs/<run_id>/`.
+4. Builds it: `build_network(dir, NetworkConfig(junction_type=..., two_way=two_way))`,
    `write_routes(generate_batch(n_cars, seed, arrival_rate, two_way=two_way), dir / "crossing.rou.xml", two_way=two_way)`,
    `write_sumocfg(net, rou, dir / "crossing.sumocfg")`.
-4. Inside `with SumoEnv(SumoEnvConfig(sumocfg=..., gui=gui, crossing_time=crossing_time, disable_right_of_way=..., seed=seed, two_way=two_way)) as env:`
-   runs `run_controller(env, ControllerConfig(method=method, switch_time=switch_time, seed=seed, arrival_rate=arrival_rate, run_id=run_id, record_snapshots=record_snapshots, two_way=two_way))`
-   for our methods, or `run_baseline(env, seed=seed, arrival_rate=arrival_rate, run_id=run_id)`
+5. Inside `with SumoEnv(SumoEnvConfig(sumocfg=..., gui=gui, crossing_time=crossing_time, disable_right_of_way=..., seed=seed, two_way=two_way)) as env:`
+   runs `run_controller(env, ControllerConfig(method=method, switch_time=switch_time, seed=seed, arrival_rate=arrival_rate, run_id=run_id, record_snapshots=record_snapshots, two_way=two_way, seq2seq_predictor=predictor, seq2seq_model_id=model_id))`
+   for our methods (`predictor` and `model_id` are `None` except for `"seq2seq"`),
+   or `run_baseline(env, seed=seed, arrival_rate=arrival_rate, run_id=run_id)`
    ([baseline_lights.md](baseline_lights.md), `src/aim/trafficlight_baseline.py`).
-5. `save_run_logs(result, "sumo_output")` (logs in `sumo_output/<run_id>/`, plus
+6. `save_run_logs(result, "sumo_output")` (logs in `sumo_output/<run_id>/`, plus
    `snapshots.jsonl` when `record_snapshots=True`) and returns `result`.
 
 `two_way` is set here only, so the network, the cars and the environment always
@@ -68,14 +81,16 @@ never alters controller logic), and `run_baseline` does not take it.
 On two-way roads the three movements are equally likely (the default weights of
 [generate_batch](dataset.md)).
 
-A method other than `"fcfs"`, `"ga"`, `"hybrid"` or `"traffic_lights"` raises
-`ValueError` naming `method`. Collisions and teleports are not raised: they are
-in the result and the logs.
+A method other than `"fcfs"`, `"ga"`, `"hybrid"`, `"seq2seq"` or
+`"traffic_lights"` raises `ValueError` naming `method`. Collisions and
+teleports are not raised: they are in the result and the logs.
 
 ## Command line
 `scripts/run_sumo.py`, with `main(argv: list[str] | None = None) -> int`:
-- `--method` (required, one of the four methods), `--seed` (default `0`),
+- `--method` (required, one of the five methods), `--seed` (default `0`),
   `--arrival-rate` (default `0.2`, cars/s per lane), `--n-cars` (default `60`);
+- `--model-path`: path to a Seq2Seq checkpoint directory (or its `weights.pt`
+  file), required when `--method seq2seq` and passed to `run_one(model_path=...)`;
 - `--two-way`: two-way roads (passed to `run_one(two_way=True)`);
 - `--placeholder-values`: use `DEFAULT_CROSSING_TIME` and `SWITCH_TIME`;
   otherwise the values come from `load_calibration(path)` (a missing file stops
@@ -128,6 +143,13 @@ two-way roads, with other cars and the values of the other file.
   forwards `record_snapshots=True` and `two_way` to `ControllerConfig` without
   changing `run_id`, and `--record-snapshots` forwards `record_snapshots=True`
   (no SUMO needed).
+- `model_path` validation: missing `model_path` with `method="seq2seq"` or
+  non-`None` `model_path` with any other method raises `ValueError` naming
+  `model_path` before building anything; with a mocked loader,
+  `method="seq2seq"` uses `predictor.model_id` in `run_id` and
+  `ControllerConfig.seq2seq_model_id` (even when `model_path` points to
+  `models/v1/weights.pt`), `--model-path` forwards `model_path`, and importing
+  `aim.runner` never imports `torch` (no SUMO or PyTorch needed).
 
 ## Suggested ticket
 `run_one` and the command line already exist for one-way roads. For Stage 2:
@@ -151,6 +173,8 @@ two-way roads, with other cars and the values of the other file.
   it. The weights would then also go into the `run_id`.
 - Measuring the two-way values and writing `results/calibration_two_way.json`:
   Stage-2 update of [calibration.md](calibration.md).
-- Seq2Seq as a method, two intersections: later updates.
+- Two intersections: later updates.
 - Batch snapshot collection and offline labelling for Seq2Seq:
   [snapshot_dataset.md](snapshot_dataset.md).
+- Seq2Seq training and checkpoint format: [seq2seq.md](seq2seq.md); offline and
+  SUMO evaluation: `seq2seq_eval.md`.
