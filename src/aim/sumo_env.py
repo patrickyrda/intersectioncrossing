@@ -16,15 +16,18 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from types import ModuleType, TracebackType
 from typing import Any, Self
 
 from aim.model import LANES, MOVEMENTS, STAGE1_LANES, Vehicle
 from aim.sumo_network import EXIT_EDGES, INCOMING_EDGES, JUNCTION_ID
+from aim.two_intersection_network import CONNECTIONS, PREFIXES
 
 __all__ = [
     "ARRIVAL_STEP",
+    "CAR_SPACE",
     "DEFAULT_CROSSING_TIME",
     "EXIT_EDGES",
     "HOLD_DURATION",
@@ -61,6 +64,9 @@ HOLD_DURATION: float = 1e6
 
 ARRIVAL_STEP: float = 0.01
 """Minimum gap (s) between the arrival estimates of consecutive cars of a lane."""
+
+CAR_SPACE: float = 7.5
+"""Road (m) taken by a stopped car: 5 m plus a 2.5 m gap (two intersections only)."""
 
 
 class SumoError(RuntimeError):
@@ -182,7 +188,8 @@ class StepInfo:
 
     Attributes:
         time: Simulation time after the step (s).
-        queue_lengths: Halted cars (speed ``< 0.1`` m/s) per lane label of the run.
+        queue_lengths: Halted cars (speed ``< 0.1`` m/s) per lane label of the run; for the
+            lane coming from the other intersection, those of the whole connecting road.
         collisions: Collision events during this step.
         teleports: Cars that started teleporting during this step.
         min_expected: SUMO's minimum expected number of vehicles (``0`` means all
@@ -353,8 +360,13 @@ def _import_traci() -> ModuleType:
     raise ImportError(_TRACI_HINT) from error
 
 
-def _discard_connection(traci: Any, label: str, conn: Any) -> None:
-    """Close the TraCI connection of a failed start, if there is one, ignoring TraCI errors."""
+def _discard_connection(traci: Any, label: str | None, conn: Any) -> None:
+    """Close the TraCI connection of a failed start, if there is one, ignoring TraCI errors.
+
+    Does nothing if ``label`` is ``None``: the connection belongs to ``main``, which closes it.
+    """
+    if label is None:
+        return
     errors = (traci.exceptions.TraCIException, traci.exceptions.FatalTraCIError)
     try:
         if conn is None:
@@ -399,18 +411,46 @@ class SumoEnv:
     Use it as a context manager (``with SumoEnv(config) as env:``): ``start()`` is called
     on entry and ``close()`` always on exit, without suppressing exceptions. Every
     SUMO/TraCI failure is raised as ``SumoError``, so callers never import ``traci``.
+
+    With two intersections, there is one environment per intersection and both share one
+    simulation. ``main`` launches, steps and closes SUMO, so it must step first:
+    ``with SumoEnv(config, "A_") as env_a, SumoEnv(config, "B_", main=env_a) as env_b:``.
     """
 
-    def __init__(self, config: SumoEnvConfig) -> None:
-        """Create a stopped environment for ``config``; SUMO is launched by ``start()``."""
+    def __init__(
+        self, config: SumoEnvConfig, prefix: str = "", main: "SumoEnv | None" = None
+    ) -> None:
+        """Create a stopped environment for ``config``; SUMO is launched by ``start()``.
+
+        Args:
+            config: How to launch SUMO and control the crossing.
+            prefix: ``"A_"`` or ``"B_"`` to read only that half of the two-intersection
+                network; ``""`` for a network with one intersection.
+            main: The environment whose simulation is used; ``None`` launches a new one.
+
+        Raises:
+            ValueError: If ``prefix`` is neither ``""`` nor in ``PREFIXES``, or if it is set
+                and ``config.two_way`` is ``False`` (the message names the parameter).
+        """
+        if prefix not in ("", *PREFIXES):
+            raise ValueError(f"prefix must be '' or one of {PREFIXES}, got {prefix!r}")
+        if prefix and not config.two_way:
+            raise ValueError(f"two_way must be True with the prefix {prefix!r}, got False")
         self._config = config
+        self._prefix = prefix
+        self._main = main
         self._lanes = LANES if config.two_way else STAGE1_LANES
+        self._incoming_edges = {lane: prefix + edge for lane, edge in INCOMING_EDGES.items()}
+        self._exit_edges = {pair: prefix + edge for pair, edge in EXIT_EDGES.items()}
         self._conn: Any = None
         self._traci_error: type[Exception] = _NotRaised
         self._fatal_error: type[Exception] = _NotRaised
         self._lane_lengths: dict[str, float] = {}
         self._lane_max_speeds: dict[str, float] = {}
         self._turn_speeds: dict[tuple[str, str], float] = {}
+        # (lane, edge, distance from the start of the edge to the junction), front to back.
+        self._watched_edges: list[tuple[str, str, float]] = []
+        self._max_cars_on_connection = 0
         self._vehicles: dict[str, _TrackedVehicle] = {}
         self._last_arrival: dict[str, float] = {}
         self._held: set[str] = set()
@@ -437,10 +477,13 @@ class SumoEnv:
     def start(self) -> None:
         """Launch SUMO, connect to it through TraCI and reset the tracking state.
 
+        With ``main``, nothing is launched: the connection of ``main`` is used, and only
+        ``main`` closes it, even if this start fails.
+
         Raises:
-            SumoError: If SUMO is already running, a TraCI error occurs during startup, or
-                ``config.two_way`` is set for a network that is not two-way (the
-                connection is closed first).
+            SumoError: If SUMO is already running, ``main`` is not running, a TraCI error
+                occurs during startup, or ``config.two_way`` is set for a network that is
+                not two-way (the connection is closed first).
             FileNotFoundError: If ``config.sumocfg`` is not a file or SUMO cannot be found.
             ImportError: If ``traci`` cannot be imported.
             ValueError: If ``config.stop_margin`` is not shorter than every incoming lane
@@ -448,6 +491,8 @@ class SumoEnv:
         """
         if self.is_running:
             raise SumoError("SUMO is already running: call close() before start()")
+        if self._main is not None and not self._main.is_running:
+            raise SumoError("main is not running: call its start() first")
         sumocfg = self._config.sumocfg
         if not sumocfg.is_file():
             raise FileNotFoundError(f"sumocfg file not found: {sumocfg}")
@@ -455,21 +500,37 @@ class SumoEnv:
         traci_error = traci.exceptions.TraCIException
         fatal_error = traci.exceptions.FatalTraCIError
         command = build_sumo_command(self._config)
-        label = f"aim-sumo-env-{uuid.uuid4().hex}"
+        label = f"aim-sumo-env-{uuid.uuid4().hex}" if self._main is None else None
         conn: Any = None
         lane_lengths: dict[str, float] = {}
         lane_max_speeds: dict[str, float] = {}
         turn_speeds: dict[tuple[str, str], float] = {}
+        watched_edges: list[tuple[str, str, float]] = []
+        max_cars_on_connection = 0
         try:
-            traci.start(command, label=label)
-            conn = traci.getConnection(label)
+            if self._main is None:
+                traci.start(command, label=label)
+                conn = traci.getConnection(label)
+            else:
+                conn = self._main._conn
             for lane in self._lanes:
-                lane_id = _lane_id(INCOMING_EDGES[lane])
+                lane_id = _lane_id(self._incoming_edges[lane])
                 lane_lengths[lane] = float(conn.lane.getLength(lane_id))
                 lane_max_speeds[lane] = float(conn.lane.getMaxSpeed(lane_id))
+                watched_edges.append((lane, self._incoming_edges[lane], lane_lengths[lane]))
+            if self._prefix:
+                # The connecting road: one direction leaves this intersection, one reaches it.
+                for exit_edge, next_edge in CONNECTIONS.items():
+                    length = float(conn.lane.getLength(_lane_id(exit_edge)))
+                    length += float(conn.lane.getLength(_lane_id(next_edge)))
+                    if exit_edge.startswith(self._prefix):
+                        max_cars_on_connection = int(length / CAR_SPACE)
+                    else:
+                        lane = next_edge[2]  # e.g. "R" in "A_R_in"
+                        watched_edges.append((lane, exit_edge, length))
             if self._config.two_way:
-                for (lane, movement), exit_edge in EXIT_EDGES.items():
-                    for link in conn.lane.getLinks(_lane_id(INCOMING_EDGES[lane])):
+                for (lane, movement), exit_edge in self._exit_edges.items():
+                    for link in conn.lane.getLinks(_lane_id(self._incoming_edges[lane])):
                         # link[0] is the exit lane, link[4] the lane inside the junction.
                         if link[0] == _lane_id(exit_edge):
                             turn_speed = float(conn.lane.getMaxSpeed(link[4]))
@@ -494,6 +555,8 @@ class SumoEnv:
         self._lane_lengths = lane_lengths
         self._lane_max_speeds = lane_max_speeds
         self._turn_speeds = turn_speeds
+        self._watched_edges = watched_edges
+        self._max_cars_on_connection = max_cars_on_connection
         self._vehicles = {}
         self._last_arrival = {}
         self._held = set()
@@ -505,13 +568,15 @@ class SumoEnv:
         """Close the TraCI connection and stop SUMO; does nothing if not running.
 
         A ``FatalTraCIError`` (SUMO already terminated) is ignored and the environment is
-        always marked stopped. Vehicle records and queue samples stay readable.
+        always marked stopped. Vehicle records and queue samples stay readable. With
+        ``main``, the environment is only marked stopped: ``main`` closes SUMO.
         """
         conn = self._conn
         if conn is None:
             return
         try:
-            conn.close()
+            if self._main is None:
+                conn.close()
         except self._fatal_error as exc:
             logger.debug("SUMO had already terminated when closing TraCI: %s", exc)
         finally:
@@ -571,6 +636,9 @@ class SumoEnv:
     def step(self) -> StepInfo:
         """Advance SUMO by one step, then update vehicle tracking, queues and counters.
 
+        With ``main``, SUMO does not move: call ``main.step()`` first, then this one, so that
+        both read the same moment.
+
         Returns:
             What SUMO reported after the step.
 
@@ -581,14 +649,14 @@ class SumoEnv:
         """
         conn = self._require_running()
         with self._traci_errors("stepping the simulation"):
-            conn.simulationStep()
+            if self._main is None:
+                conn.simulationStep()
             now = float(conn.simulation.getTime())
             self._detect_new_vehicles(conn, now)
             self._track_junction(conn, now)
-            queue_lengths = {
-                lane: int(conn.lane.getLastStepHaltingNumber(_lane_id(INCOMING_EDGES[lane])))
-                for lane in self._lanes
-            }
+            queue_lengths = dict.fromkeys(self._lanes, 0)
+            for lane, edge, _ in self._watched_edges:
+                queue_lengths[lane] += int(conn.lane.getLastStepHaltingNumber(_lane_id(edge)))
             collisions = len(conn.simulation.getCollisions())
             teleports = int(conn.simulation.getStartingTeleportNumber())
             min_expected = int(conn.simulation.getMinExpectedNumber())
@@ -604,10 +672,13 @@ class SumoEnv:
         )
 
     def _detect_new_vehicles(self, conn: Any, now: float) -> None:
-        """Record the cars seen for the first time on an incoming lane, front to back."""
-        for lane in self._lanes:
-            lane_id = _lane_id(INCOMING_EDGES[lane])
-            for veh_id in reversed(conn.lane.getLastStepVehicleIDs(lane_id)):
+        """Record the cars seen for the first time on a watched edge, front to back.
+
+        The watched edges are the incoming ones and, with two intersections, the edge that
+        leads from the other intersection to one of them.
+        """
+        for lane, edge, distance in self._watched_edges:
+            for veh_id in reversed(conn.lane.getLastStepVehicleIDs(_lane_id(edge))):
                 if veh_id in self._vehicles:
                     continue
                 pos = float(conn.vehicle.getLanePosition(veh_id))
@@ -616,7 +687,11 @@ class SumoEnv:
                 movement, turn_speed, decel = "straight", None, None
                 if self._config.two_way:
                     route = conn.vehicle.getRoute(veh_id)
-                    matches = [m for m in MOVEMENTS if EXIT_EDGES[(lane, m)] == route[-1]]
+                    steps = list(pairwise(route))  # each edge with the one that follows it
+                    incoming = self._incoming_edges[lane]
+                    matches = [
+                        m for m in MOVEMENTS if (incoming, self._exit_edges[(lane, m)]) in steps
+                    ]
                     if not matches:
                         raise SumoError(
                             f"route {route} of vehicle {veh_id!r} matches no movement "
@@ -629,7 +704,7 @@ class SumoEnv:
                 arrival_time = estimate_arrival_time(
                     now,
                     pos,
-                    self._lane_lengths[lane],
+                    distance,
                     v_free,
                     self._last_arrival.get(lane),
                     turn_speed,
@@ -649,7 +724,7 @@ class SumoEnv:
 
     def _track_junction(self, conn: Any, now: float) -> None:
         """Set the entry and exit times of the cars that reached or cleared junction ``J``."""
-        junction_prefix = f":{JUNCTION_ID}_"
+        junction_prefix = f":{self._prefix}{JUNCTION_ID}_"
         for vehicle in self._vehicles.values():
             if vehicle.entry_time is not None and vehicle.exit_time is not None:
                 continue
@@ -660,7 +735,7 @@ class SumoEnv:
                 if vehicle.entry_time is not None and vehicle.exit_time is None:
                     vehicle.exit_time = now
                 continue
-            exit_edge = EXIT_EDGES[(vehicle.lane, vehicle.movement)]
+            exit_edge = self._exit_edges[(vehicle.lane, vehicle.movement)]
             if vehicle.entry_time is None and (
                 road_id.startswith(junction_prefix) or road_id == exit_edge
             ):
@@ -699,7 +774,7 @@ class SumoEnv:
         vehicles: list[Vehicle] = []
         with self._traci_errors("reading the waiting vehicles"):
             for lane in self._lanes:
-                lane_id = _lane_id(INCOMING_EDGES[lane])
+                lane_id = _lane_id(self._incoming_edges[lane])
                 for veh_id in conn.lane.getLastStepVehicleIDs(lane_id):
                     tracked = self._vehicles.get(veh_id)
                     if tracked is None or tracked.entry_time is not None:
@@ -727,6 +802,31 @@ class SumoEnv:
         vehicles = self._vehicles.values()
         return sorted(v.id for v in vehicles if v.entry_time is not None and v.exit_time is None)
 
+    def has_room(self, vehicle: Vehicle, released: list[Vehicle]) -> bool:
+        """Whether ``vehicle`` can be released without overfilling the connecting road.
+
+        Args:
+            vehicle: Car of this intersection.
+            released: Cars already released that have not left this intersection yet.
+
+        Returns:
+            ``True`` if ``vehicle`` does not go to the other intersection, or if the cars on
+            its way there, plus those of ``released`` that take the same exit, are fewer than
+            the cars that the connecting road can hold in that direction.
+
+        Raises:
+            SumoError: If SUMO is not running or a TraCI call fails.
+        """
+        conn = self._require_running()
+        exit_edge = self._exit_edges[(vehicle.lane, vehicle.movement)]
+        if exit_edge not in CONNECTIONS:
+            return True
+        n_cars = sum(self._exit_edges[(car.lane, car.movement)] == exit_edge for car in released)
+        with self._traci_errors("counting the cars of the connecting road"):
+            for edge in (exit_edge, CONNECTIONS[exit_edge]):
+                n_cars += int(conn.edge.getLastStepVehicleNumber(edge))
+        return n_cars < self._max_cars_on_connection
+
     # --- Controlling vehicles ------------------------------------------------------
 
     def hold_vehicle(self, veh_id: str) -> bool:
@@ -748,7 +848,7 @@ class SumoEnv:
         tracked = self._vehicles.get(veh_id)
         if tracked is None:
             return False
-        edge = INCOMING_EDGES[tracked.lane]
+        edge = self._incoming_edges[tracked.lane]
         with self._traci_errors(f"holding vehicle {veh_id!r}"):
             try:
                 if conn.vehicle.getRoadID(veh_id) != edge:
@@ -783,7 +883,7 @@ class SumoEnv:
                 if tracked is None:
                     self._held.discard(veh_id)
                     return
-                edge = INCOMING_EDGES[tracked.lane]
+                edge = self._incoming_edges[tracked.lane]
                 if conn.vehicle.getRoadID(veh_id) != edge:
                     self._held.discard(veh_id)
                     return

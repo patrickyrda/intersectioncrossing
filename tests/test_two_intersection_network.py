@@ -1,4 +1,4 @@
-"""Tests for the two-intersection scenario (specs/two_intersection_network.md)."""
+"""Tests for two intersections (specs/two_intersection_network.md, specs/sumo_env.md)."""
 
 import subprocess
 import xml.etree.ElementTree as ET
@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from aim.sumo_env import find_sumo
+from aim.model import Vehicle
+from aim.sumo_env import SumoEnv, SumoEnvConfig, find_sumo
 from aim.sumo_network import NetworkConfig, find_netconvert, write_sumocfg
 from aim.two_intersection_network import (
     Trip,
@@ -91,3 +92,56 @@ def test_sumo_runs_two_intersections(tmp_path: Path, connecting_length: float) -
 
     assert "warning" not in (result.stdout + result.stderr).lower()
     assert len(ET.parse(tripinfo_path).getroot().findall("tripinfo")) == 60
+
+
+# --- SumoEnv on one half of the network (specs/sumo_env.md#two-intersections-stage-3) ---
+
+
+def _env_config(out_dir: Path, connecting_length: float) -> SumoEnvConfig:
+    """Build the scenario of the worked example, driven by SUMO's own rules."""
+    net_path = build_two_intersection_network(out_dir, connecting_length=connecting_length)
+    rou_path = write_trips(generate_trips(6, seed=0), out_dir / "crossing.rou.xml")
+    cfg_path = write_sumocfg(net_path, rou_path, out_dir / "crossing.sumocfg")
+    return SumoEnvConfig(sumocfg=cfg_path, disable_right_of_way=False, two_way=True)
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+def test_two_envs_record_the_worked_example(tmp_path: Path) -> None:
+    """T54 criterion 1: A and B record their cars; B_R1 crosses both without really waiting."""
+    config = _env_config(tmp_path, connecting_length=400.0)
+    with SumoEnv(config, prefix="A_") as env_a, SumoEnv(config, prefix="B_", main=env_a) as env_b:
+        while not env_a.is_done() and env_a.sim_time < 200.0:
+            env_a.step()
+            env_b.step()
+
+    cars_a = {record.id: record for record in env_a.vehicle_records()}
+    cars_b = {record.id: record for record in env_b.vehicle_records()}
+    assert set(cars_a) == {"A_D1", "A_U1", "A_U2", "A_D2", "B_R1"}
+    assert set(cars_b) == {"B_R1", "B_R2", "A_D2"}
+    for record, movement in ((cars_b["B_R1"], "straight"), (cars_a["B_R1"], "left")):
+        assert (record.lane, record.movement) == ("R", movement)
+        assert record.entry_time is not None
+        assert record.entry_time - record.arrival_time < 1.0
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+def test_has_room_until_the_connecting_road_is_full(tmp_path: Path) -> None:
+    """T54 criterion 2: 11 cars fit on 100 m towards B; a car that turns left at A always goes."""
+    to_b = Vehicle("A_L1", "L", "straight", 10.0, 2.0)
+    left = Vehicle("A_L2", "L", "left", 11.0, 2.0)
+    with SumoEnv(_env_config(tmp_path, connecting_length=100.0), prefix="A_") as env:
+        assert env.has_room(to_b, [to_b] * 10) is True
+        assert env.has_room(to_b, [to_b] * 11) is False
+        assert env.has_room(left, [to_b] * 11) is True
+        assert env.has_room(left, [left] * 11) is True
+
+
+@pytest.mark.parametrize(
+    ("prefix", "two_way", "name"), [("C_", True, "prefix"), ("A_", False, "two_way")]
+)
+def test_invalid_prefix_raises(prefix: str, two_way: bool, name: str) -> None:
+    """T54 criterion 3: an unknown prefix, or a prefix on one-way roads, raises ``ValueError``."""
+    with pytest.raises(ValueError, match=f"^{name} "):
+        SumoEnv(SumoEnvConfig(sumocfg=Path("crossing.sumocfg"), two_way=two_way), prefix=prefix)
