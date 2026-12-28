@@ -37,6 +37,9 @@ CONNECTING_LENGTH: float = 400.0
 MIN_CONNECTING_LENGTH: float = 100.0
 """Smallest allowed distance (m): a car needs room to brake once it is past ``M``."""
 
+LIGHT_OFFSET: float = 2.0
+"""With traffic lights, how much later (s) B turns green than A."""
+
 
 @dataclass(frozen=True)
 class Trip:
@@ -51,6 +54,7 @@ def build_two_intersection_network(
     out_dir: str | Path,
     config: NetworkConfig | None = None,
     connecting_length: float = CONNECTING_LENGTH,
+    light_offset: float = LIGHT_OFFSET,
 ) -> Path:
     """Glue two copies of the two-way intersection together and compile the network.
 
@@ -59,13 +63,15 @@ def build_two_intersection_network(
         config: Config of both intersections; defaults to ``NetworkConfig(two_way=True)``.
             Its ``road_length`` is the length of the 6 outer roads only.
         connecting_length: Distance (m) between the centres of the two intersections.
+        light_offset: How much later (s) B turns green than A; only used with
+            ``config.junction_type == "traffic_light"``.
 
     Returns:
         Path of the compiled ``<out_dir>/crossing.net.xml``.
 
     Raises:
-        ValueError: If ``config.two_way`` is ``False`` or ``connecting_length`` is not
-            finite and ``>= MIN_CONNECTING_LENGTH``.
+        ValueError: If ``config.two_way`` is ``False``, ``connecting_length`` is not finite
+            and ``>= MIN_CONNECTING_LENGTH``, or ``light_offset`` is not finite and ``>= 0``.
         FileNotFoundError: If ``netconvert`` cannot be found.
         RuntimeError: If ``netconvert`` fails.
     """
@@ -77,6 +83,8 @@ def build_two_intersection_network(
             f"connecting_length must be finite and >= {MIN_CONNECTING_LENGTH}, "
             f"got {connecting_length!r}"
         )
+    if not math.isfinite(light_offset) or light_offset < 0:
+        raise ValueError(f"light_offset must be finite and >= 0, got {light_offset!r}")
 
     nodes_path, edges_path, connections_path = write_plain_xml(out_dir, cfg)
     for path in (nodes_path, edges_path, connections_path):
@@ -105,9 +113,14 @@ def build_two_intersection_network(
                 )
         _write_xml(double, path)
 
-    return compile_network(
+    net_path = compile_network(
         nodes_path, edges_path, connections_path, Path(out_dir) / "crossing.net.xml"
     )
+    if cfg.junction_type == "traffic_light":
+        net = ET.parse(net_path).getroot()
+        net.find("tlLogic[@id='B_J']").set("offset", _format_number(light_offset))
+        _write_xml(net, net_path)
+    return net_path
 
 
 def generate_trips(n_cars: int, seed: int, arrival_rate: float = 0.2) -> list[Trip]:

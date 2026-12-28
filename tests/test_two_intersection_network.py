@@ -369,3 +369,37 @@ def test_command_line_two_intersections(monkeypatch: pytest.MonkeyPatch) -> None
         script.main(["--method", "fcfs", "--hold-when-full"])
     assert error.value.code == 2
     assert len(calls) == 1
+
+
+# --- One traffic light per intersection (specs/baseline_lights.md#two-intersections-stage-3) ---
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+def test_sumo_lights_at_two_intersections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """T58 criterion 1: all 12 + 13 crossings end safely, and the light of B is 2 s late."""
+    monkeypatch.chdir(tmp_path)
+
+    results = run_two_intersections(
+        "traffic_lights", seed=0, arrival_rate=0.2, crossing_time=2.2, switch_time=1.8, n_cars=20
+    )
+
+    assert [result.n_vehicles for result in results] == [12, 13]
+    assert all(row.exit_time is not None for result in results for row in result.vehicle_log)
+    assert [(result.collisions, result.teleports) for result in results] == [(0, 0), (0, 0)]
+    (net_path,) = Path("sumo").glob("runs/*/crossing.net.xml")
+    lights = ET.parse(net_path).getroot().findall("tlLogic")
+    offsets = {light.attrib["id"]: float(light.attrib["offset"]) for light in lights}
+    assert offsets == {"A_J": 0.0, "B_J": 2.0}
+
+
+def test_invalid_light_settings_raise(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """T58 criterion 2: a negative offset, or a light that holds cars, raises ``ValueError``."""
+    monkeypatch.chdir(tmp_path)
+    demand = {"seed": 0, "arrival_rate": 0.2, "crossing_time": 2.2, "switch_time": 1.8}
+
+    with pytest.raises(ValueError, match="^light_offset "):
+        build_two_intersection_network(tmp_path, light_offset=-1.0)
+    with pytest.raises(ValueError, match="^hold_when_full "):
+        run_two_intersections("traffic_lights", **demand, hold_when_full=True)
+    assert list(tmp_path.iterdir()) == []  # nothing was built
