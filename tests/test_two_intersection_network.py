@@ -1,16 +1,21 @@
 """Tests for two intersections (specs/two_intersection_network.md, specs/sumo_env.md)."""
 
+import importlib.util
 import itertools
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from aim.calibration import CALIBRATION_TWO_WAY_PATH
 from aim.compatibility import vehicles_conflict
 from aim.controller import ControllerConfig, run_controllers
 from aim.model import Vehicle
+from aim.runner import run_two_intersections
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, find_sumo
 from aim.sumo_network import NetworkConfig, find_netconvert, write_sumocfg
 from aim.two_intersection_network import (
@@ -310,3 +315,57 @@ def test_invalid_hold_when_full_raises() -> None:
     """T56 criterion 3: a ``hold_when_full`` that is not a bool raises ``ValueError``."""
     with pytest.raises(ValueError, match="^hold_when_full "):
         ControllerConfig(hold_when_full="yes")
+
+
+# --- Launching a run on two intersections (specs/run.md#two-intersections-stage-3) ---
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+def test_sumo_run_two_intersections(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """T57 criterion 1: 20 cars make 12 + 13 crossings, safe, with one log folder for each."""
+    monkeypatch.chdir(tmp_path)
+
+    results = run_two_intersections(
+        "fcfs", seed=0, arrival_rate=0.2, crossing_time=2.2, switch_time=1.8, n_cars=20
+    )
+
+    assert [result.n_vehicles for result in results] == [12, 13]
+    assert [(result.collisions, result.teleports) for result in results] == [(0, 0), (0, 0)]
+    run_id = "two_intersections-c400-fcfs-r0.2-n20-ct2.2-st1.8-s0"
+    logs = {path.relative_to("sumo_output").as_posix() for path in Path("sumo_output").glob("*/*")}
+    assert logs == {
+        f"{run_id}-{name}/{file}"
+        for name in ("A", "B")
+        for file in ("vehicles.csv", "queues.csv", "decisions.csv", "run.json")
+    }
+
+
+def test_command_line_two_intersections(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T57 criterion 2: the options reach the run; ``--hold-when-full`` alone is an error."""
+    path = Path(__file__).resolve().parents[1] / "scripts" / "run_sumo.py"
+    spec = importlib.util.spec_from_file_location("run_sumo", path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    calls: list[dict[str, Any]] = []
+
+    def fake_run(method: str, **kwargs: Any) -> list[SimpleNamespace]:
+        """Note the arguments and return the results of A and B."""
+        calls.append(kwargs)
+        numbers = {"duration_s": 80.0, "steps_run": 800, "collisions": 0, "teleports": 0}
+        return [SimpleNamespace(run_id=f"fake-{name}", **numbers) for name in ("A", "B")]
+
+    # Reading another calibration file is a KeyError.
+    files = {CALIBRATION_TWO_WAY_PATH: {"crossing_time": 2.2, "switch_time": 1.8}}
+    monkeypatch.setattr(script, "run_two_intersections", fake_run)
+    monkeypatch.setattr(script, "load_calibration", lambda asked: files[asked])
+
+    argv = ["--method", "fcfs", "--connecting-length", "100", "--hold-when-full"]
+    assert script.main([*argv, "--two-intersections"]) == 0
+    assert (calls[0]["connecting_length"], calls[0]["hold_when_full"]) == (100, True)
+    assert (calls[0]["crossing_time"], calls[0]["switch_time"]) == (2.2, 1.8)
+
+    with pytest.raises(SystemExit) as error:
+        script.main(["--method", "fcfs", "--hold-when-full"])
+    assert error.value.code == 2
+    assert len(calls) == 1
