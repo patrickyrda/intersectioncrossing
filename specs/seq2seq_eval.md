@@ -290,14 +290,9 @@ CLI arguments:
 - **Stage 1 (collect):**
   - `--dataset` (`Path | None`, default `None`): if provided, **skips Stage 1**
     and uses this existing JSONL directly;
-  - `--collect-methods` (`nargs="+"`, default `["hybrid"]`),
-    `--collect-rates` (`nargs="+"`, `type=float`, default `[0.1, 0.15, 0.2, 0.25]`),
+  - `--collect-rates` (`nargs="+"`, `type=float`, default `[0.1, 0.15, 0.2, 0.25]`),
     `--collect-seeds` (`nargs="+"`, `type=int`, default `[0, 1, 2, 3, 4]`),
-    `--collect-n-cars` (`int`, default `60`),
-    `--min-cars` (`int`, default `2`), `--min-codes` (`int`, default `2`),
-    `--no-deduplicate` (`action="store_true"`),
-    `--brute-force-max-codes` (`int`, default `10_000`),
-    `--strict` (`action="store_true"`);
+    `--collect-n-cars` (`int`, default `60`);
 - **Stage 2 (train):**
   - `--model-path` (`Path | None`, default `None`): if provided, **skips
     Stage 2** (and Stage 1 if `--dataset` is also given or inferred from

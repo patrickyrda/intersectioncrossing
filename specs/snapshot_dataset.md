@@ -30,7 +30,7 @@ Code is split by concern:
   builds the JSONL dataset (reusing `save_dataset` and `load_dataset` from
   `src/aim/dataset.py`);
 - `scripts/collect_snapshots.py`: lightweight CLI running `run_one` over a grid
-  of methods, seeds and arrival rates with `record_snapshots=True`, then
+  of seeds and arrival rates (`"hybrid"` runs, `record_snapshots=True`), then
   building the labelled JSONL file.
 
 ## 1. Raw snapshots recorded during SUMO runs
@@ -305,8 +305,6 @@ Follows [specs/README.md](README.md): launches every SUMO simulation through
 or `run_controller` directly.
 
 CLI arguments:
-- `--methods`: `nargs="+"`, choices `("fcfs", "ga", "hybrid")`, default
-  `["hybrid"]` (e.g. `--methods hybrid` or `--methods hybrid fcfs`);
 - `--arrival-rates`: `nargs="+"`, `type=float`, default `[0.1, 0.15, 0.2, 0.25]`;
 - `--seeds`: `nargs="+"`, `type=int`, default `[0, 1, 2, 3, 4]`;
 - `--n-cars`: `type=int`, default `60`;
@@ -314,15 +312,6 @@ CLI arguments:
   `scripts/run_sumo.py`: `CALIBRATION_TWO_WAY_PATH` vs `CALIBRATION_PATH`);
 - `--placeholder-values`: `action="store_true"` (use `DEFAULT_CROSSING_TIME`
   and `SWITCH_TIME`, useful before `calibration_two_way.json` is generated);
-- `--min-cars`: `type=int`, default `2`;
-- `--max-cars`: `type=int`, default `None`;
-- `--min-codes`: `type=int`, default `2`;
-- `--no-deduplicate`: `action="store_true"` (passes `deduplicate=False`);
-- `--brute-force-max-codes`: `type=int`, default `10_000`;
-- `--label-mode`: choices `("hybrid", "both")`, default `"hybrid"`;
-- `--strict`: `action="store_true"` (raise `RuntimeError` naming `run_id` if
-  any run reports `collisions > 0` or `teleports > 0`; without `--strict`, log
-  a warning and exclude the corrupted run from `run_dirs`);
 - `--out`: `type=Path`, default `None` (resolves to
   `Path("data/snapshots_two_way.jsonl")` when `--two-way` is set, else
   `Path("data/snapshots_one_way.jsonl")`).
@@ -330,15 +319,13 @@ CLI arguments:
 Steps:
 1. Resolve `(crossing_time, switch_time)` identically to `scripts/run_sumo.py`
    (`--placeholder-values` or `load_calibration(...)`), and resolve `out_path`.
-2. For each `method` in `--methods`, `rate` in `--arrival-rates`, `seed` in
-   `--seeds`:
+2. For each `rate` in `--arrival-rates`, `seed` in `--seeds`:
    - call
-     `result = run_one(method, seed=seed, arrival_rate=rate, crossing_time=crossing_time, switch_time=switch_time, n_cars=n_cars, two_way=two_way, record_snapshots=True)`;
-   - if `result.collisions > 0 or result.teleports > 0`:
-     - if `--strict`, raise `RuntimeError` naming `result.run_id`;
-     - else log a warning and skip this run;
+     `result = run_one("hybrid", seed=seed, arrival_rate=rate, crossing_time=crossing_time, switch_time=switch_time, n_cars=n_cars, two_way=two_way, record_snapshots=True)`;
+   - if `result.collisions > 0 or result.teleports > 0`, log a warning naming
+     `result.run_id` and skip this run;
    - otherwise append `Path(LOGS_DIR) / result.run_id` to `run_dirs`.
-3. Call `df = build_snapshot_dataset(run_dirs, min_cars=..., max_cars=..., min_codes=..., deduplicate=not args.no_deduplicate, brute_force_max_codes=..., label_mode=...)`
+3. Call `df = build_snapshot_dataset(run_dirs)` (default options)
    and `save_dataset(df, out_path)`.
 4. Print a concise summary: runs executed / kept, snapshots kept, brute-force vs
    GA label counts, `n_cars` min/max, mean `gain_pct`, and `out_path`. Return
@@ -428,8 +415,8 @@ Without SUMO installed:
 - Round-trip `load_dataset(save_dataset(df, path))` preserves all columns,
   types, `vehicles` dicts, codes, and floats within `1e-9`.
 - `scripts/collect_snapshots.py` tested with mocked `run_one` and
-  `load_calibration` (no SUMO required): checks `--methods`, `--strict`,
-  default `--out` with and without `--two-way`, and `--no-deduplicate`.
+  `load_calibration` (no SUMO required): checks the grid of runs, the
+  skipped runs, and the default `--out` with and without `--two-way`.
 
 With SUMO installed (`@pytest.mark.sumo`):
 - `run_one("hybrid", seed=0, arrival_rate=0.2, crossing_time=2.0, switch_time=1.0, n_cars=20, two_way=True, record_snapshots=True)`

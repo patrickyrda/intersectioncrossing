@@ -21,14 +21,6 @@ from aim.sumo_env import find_sumo
 from aim.sumo_network import find_netconvert
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "collect_snapshots.py"
-_DEFAULT_OPTIONS = {
-    "min_cars": 2,
-    "max_cars": None,
-    "min_codes": 2,
-    "deduplicate": True,
-    "brute_force_max_codes": 10_000,
-    "label_mode": "hybrid",
-}
 
 
 def _load_script() -> ModuleType:
@@ -77,35 +69,30 @@ def _patch_script(
 
 
 @pytest.mark.parametrize(
-    ("argv", "calibration", "times", "grid", "n_cars", "options", "out"),
+    ("argv", "calibration", "times", "grid", "n_cars", "out"),
     [
         (
             [],
             "results/calibration.json",
             (1.75, 0.65),
-            (["hybrid"], [0.1, 0.15, 0.2, 0.25], [0, 1, 2, 3, 4]),
+            ([0.1, 0.15, 0.2, 0.25], [0, 1, 2, 3, 4]),
             60,
-            {},
             "data/snapshots_one_way.jsonl",
         ),
         (
-            "--two-way --methods fcfs ga --arrival-rates 0.1 0.3 --seeds 7 8 --n-cars 12 "
-            "--no-deduplicate --label-mode both".split(),
+            "--two-way --arrival-rates 0.1 0.3 --seeds 7 8 --n-cars 12".split(),
             "results/calibration_two_way.json",
             (2.2, 1.8),
-            (["fcfs", "ga"], [0.1, 0.3], [7, 8]),
+            ([0.1, 0.3], [7, 8]),
             12,
-            {"deduplicate": False, "label_mode": "both"},
             "data/snapshots_two_way.jsonl",
         ),
         (
-            "--placeholder-values --arrival-rates 0.2 --seeds 1 --min-cars 3 --max-cars 8 "
-            "--min-codes 5 --brute-force-max-codes 50 --out other/mine.jsonl".split(),
+            "--placeholder-values --arrival-rates 0.2 --seeds 1 --out other/mine.jsonl".split(),
             None,
             (2.0, 1.0),
-            (["hybrid"], [0.2], [1]),
+            ([0.2], [1]),
             60,
-            {"min_cars": 3, "max_cars": 8, "min_codes": 5, "brute_force_max_codes": 50},
             "other/mine.jsonl",
         ),
     ],
@@ -118,9 +105,8 @@ def test_main_runs_the_grid_and_saves_the_dataset(
     argv: list[str],
     calibration: str | None,
     times: tuple[float, float],
-    grid: tuple[list[str], list[float], list[int]],
+    grid: tuple[list[float], list[int]],
     n_cars: int,
-    options: dict[str, Any],
     out: str,
 ) -> None:
     """AC1: the options reach run_one and the builder; the dataset and summary are written."""
@@ -135,11 +121,11 @@ def test_main_runs_the_grid_and_saves_the_dataset(
 
     assert script.main(argv) == 0
 
-    methods, rates, seeds = grid
-    expected = [(m, rate, seed) for m in methods for rate in rates for seed in seeds]
+    rates, seeds = grid
+    expected = [(rate, seed) for rate in rates for seed in seeds]
     assert runs == [
         {
-            "method": method,
+            "method": "hybrid",
             "seed": seed,
             "arrival_rate": rate,
             "crossing_time": crossing_time,
@@ -148,10 +134,10 @@ def test_main_runs_the_grid_and_saves_the_dataset(
             "two_way": "--two-way" in argv,
             "record_snapshots": True,
         }
-        for method, rate, seed in expected
+        for rate, seed in expected
     ]
-    run_dirs = [Path("sumo_output") / f"{m}-r{rate}-s{seed}" for m, rate, seed in expected]
-    assert builds == [(run_dirs, {**_DEFAULT_OPTIONS, **options})]
+    run_dirs = [Path("sumo_output") / f"hybrid-r{rate}-s{seed}" for rate, seed in expected]
+    assert builds == [(run_dirs, {})]
     assert len(load_dataset(tmp_path / out)) == 3
 
     summary = capsys.readouterr().out
@@ -163,23 +149,19 @@ def test_main_runs_the_grid_and_saves_the_dataset(
 
 
 @pytest.mark.parametrize("problem", ["collisions", "teleports"])
-def test_main_corrupted_run_is_excluded_or_raises_with_strict(
+def test_main_corrupted_run_is_excluded(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
     caplog: pytest.LogCaptureFixture,
     problem: str,
 ) -> None:
-    """AC2: a run with collisions or teleports is skipped with a warning, or raises."""
+    """AC2: a run with collisions or teleports is skipped with a warning."""
     monkeypatch.chdir(tmp_path)
     script = _load_script()
     _, builds = _patch_script(monkeypatch, script, problems={1: {problem: 2}})
     argv = ["--placeholder-values", "--arrival-rates", "0.2", "--seeds", "0", "1", "2"]
     out = tmp_path / "data" / "snapshots_one_way.jsonl"
-
-    with pytest.raises(RuntimeError, match="hybrid-r0.2-s1"):
-        script.main([*argv, "--strict"])
-    assert builds == [] and not out.exists()
 
     assert script.main(argv) == 0
     warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
@@ -211,7 +193,7 @@ def test_main_real_sumo_two_way_run_gives_a_valid_dataset(
 ) -> None:
     """AC3: one real two-way run gives one snapshot per decision and a valid dataset."""
     monkeypatch.chdir(tmp_path)
-    argv = "--two-way --placeholder-values --arrival-rates 0.2 --seeds 0 --n-cars 20 --strict"
+    argv = "--two-way --placeholder-values --arrival-rates 0.2 --seeds 0 --n-cars 20"
     assert _load_script().main(argv.split()) == 0
 
     run_id = "two_way-hybrid-r0.2-n20-ct2-st1-s0"
