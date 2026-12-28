@@ -225,7 +225,7 @@ def test_main_real_sumo_two_way_run_gives_a_valid_dataset(
     df = load_dataset(tmp_path / "data" / "snapshots_two_way.jsonl")
     assert 0 < len(df) <= len(snapshots)
     assert set(df["run_id"]) == {run_id} and df["two_way"].all()
-    assert (df["n_cars"] >= 2).all() and (df["n_codes"] >= 2).all()
+    assert (df["n_cars"] >= 2).all()
     assert (df["best_fitness"] <= df["fcfs_fitness"] + 1e-9).all()
     for row in df.itertuples():
         assert sorted(row.best_code) == sorted(car["lane"] for car in row.vehicles)

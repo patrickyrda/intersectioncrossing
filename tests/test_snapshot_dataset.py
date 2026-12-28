@@ -154,12 +154,12 @@ class TraciImportRecorder(importlib.abc.MetaPathFinder):
 
 
 def test_constants_and_columns_match_spec() -> None:
-    """Public constants and the 28-column SNAPSHOT_COLUMNS tuple match the spec."""
+    """Public constants and the 27-column SNAPSHOT_COLUMNS tuple match the spec."""
     assert LABEL_MODES == ("hybrid", "both")
     assert DEFAULT_BRUTE_FORCE_MAX_CODES == HYBRID_MAX_CODES == 10_000
     assert DEFAULT_MIN_CARS == 2
     assert DEFAULT_MIN_CODES == 2
-    assert len(SNAPSHOT_COLUMNS) == 28
+    assert len(SNAPSHOT_COLUMNS) == 27
     assert SNAPSHOT_COLUMNS == (
         "id",
         "source",
@@ -169,7 +169,6 @@ def test_constants_and_columns_match_spec() -> None:
         "decision_index",
         "snapshot_time",
         "n_cars",
-        "n_codes",
         "two_way",
         "arrival_rate",
         "crossing_time",
@@ -373,7 +372,6 @@ def test_label_snapshot_stage2_worked_example() -> None:
     assert row["decision_index"] == 5
     assert row["snapshot_time"] == 20.0
     assert row["n_cars"] == 4
-    assert row["n_codes"] == 12
     assert row["two_way"] is True
     assert row["arrival_rate"] == 0.2
     assert row["crossing_time"] == 2.0
@@ -469,7 +467,6 @@ def test_label_snapshot_modes_cutoff_determinism_and_overrides() -> None:
     empty_snap = dataclasses.replace(snap, uncommitted=(), ready=(), code="")
     row_empty = label_snapshot(empty_snap, run_meta)
     assert row_empty["n_cars"] == 0
-    assert row_empty["n_codes"] == 1
     assert row_empty["crossing_time"] is None
     assert row_empty["gain_pct"] == 0.0
 
@@ -698,7 +695,6 @@ def test_build_snapshot_dataset_filters_deduplicates_and_round_trips(tmp_path: P
         "two_way-fcfs-s2-d2",
     ]
     assert all(2 <= n <= 4 for n in df["n_cars"])
-    assert all(c >= 2 for c in df["n_codes"])
     assert set(df["label_source"]) == {"brute_force", "ga"}
 
     # With deduplicate=False, pair_dup_diff_ids is also kept.
@@ -732,7 +728,6 @@ def test_build_snapshot_dataset_filters_deduplicates_and_round_trips(tmp_path: P
             "seed",
             "decision_index",
             "n_cars",
-            "n_codes",
             "two_way",
             "objective",
             "fcfs_code",

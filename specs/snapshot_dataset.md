@@ -222,7 +222,6 @@ JSONL files with the same loader (`load_dataset` from `src/aim/dataset.py`):
 | `decision_index` | `int` | snapshot-specific | 0-based replan index within the run |
 | `snapshot_time` | `float` | snapshot-specific | simulation time `t` of the snapshot (s) |
 | `n_cars` | `int` | yes | number of uncommitted cars in the snapshot |
-| `n_codes` | `int` | snapshot-specific | `count_codes(vehicles)` |
 | `two_way` | `bool` | yes (Stage 2) | `True` for two-way (Stage 2), `False` for one-way (Stage 1) |
 | `arrival_rate` | `float \| None` | yes | demand metadata from `run_meta["arrival_rate"]` |
 | `crossing_time` | `float \| None` | yes | `vehicles[0].crossing_time` (`None` if empty) |
