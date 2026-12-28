@@ -114,6 +114,7 @@ class ControllerConfig:
     arrival_rate: float | None = None
     record_snapshots: bool = False
     two_way: bool | None = None
+    hold_when_full: bool = False
 
     def __post_init__(self) -> None:
         """Validate every field; raise ``ValueError`` naming the faulty field."""
@@ -147,6 +148,8 @@ class ControllerConfig:
             raise ValueError(f"record_snapshots must be a bool, got {self.record_snapshots!r}")
         if self.two_way is not None and not isinstance(self.two_way, bool):
             raise ValueError(f"two_way must be None or a bool, got {self.two_way!r}")
+        if not isinstance(self.hold_when_full, bool):
+            raise ValueError(f"hold_when_full must be a bool, got {self.hold_when_full!r}")
 
 
 @dataclass(frozen=True)
@@ -355,7 +358,9 @@ def control_steps(
     Applies event-driven replanning from the real junction state (via ``ready_vehicles``)
     and releases together the cars that do not conflict: a car goes only when it conflicts
     with no car still held ahead of it in the plan and no released car of another lane
-    that has not left the junction. Does not start or close ``env``.
+    that has not left the junction. With ``hold_when_full``, a car that has no room after
+    the junction stays held too, and only holds the cars behind it in its lane. Does not
+    start or close ``env``.
 
     Args:
         env: Running ``SumoEnv`` (or compatible test double).
@@ -480,8 +485,14 @@ def control_steps(
 
         # 7. Release every car that conflicts with nobody ahead of it
         waiting_ahead: list[Vehicle] = []
+        no_room: list[Vehicle] = []  # held because the connecting road is full
         for v in plan_order:
             on_time = t + _TIME_TOL >= v.arrival_time - cfg.release_lead_time
+            if cfg.hold_when_full:
+                full = on_time and not env.has_room(v, committed_order)
+                if full or any(c.lane == v.lane for c in no_room):
+                    no_room.append(v)  # not in waiting_ahead: the other lanes can go
+                    continue
             held_ahead = any(vehicles_conflict(w, v) for w in waiting_ahead)
             committed = any(c.lane != v.lane and vehicles_conflict(c, v) for c in committed_order)
             just_left = any(
@@ -495,7 +506,7 @@ def control_steps(
                 committed_order.append(v)  # the next cars of the plan are checked against it
             else:
                 waiting_ahead.append(v)
-        plan_order = waiting_ahead
+        plan_order = [v for v in plan_order if v not in committed_order]
 
     final_records = sorted(env.vehicle_records(), key=lambda r: (r.arrival_time, r.id))
     vehicle_log = [

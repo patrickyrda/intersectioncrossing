@@ -222,3 +222,91 @@ def test_sumo_two_controllers_cross_every_car(tmp_path: Path) -> None:
     assert len(log) == 53
     assert all(row.exit_time is not None for row in log)
     assert [(result.collisions, result.teleports) for result in results] == [(0, 0), (0, 0)]
+
+
+# --- Holding cars when the connecting road is full (specs/controller.md#hold_when_full) ---
+
+
+@pytest.mark.parametrize(
+    ("room_from", "released"),
+    [
+        (1, [(1, "A_D1"), (1, "A_D2"), (1, "B_R1")]),
+        (2, [(1, "A_U1"), (1, "B_R1"), (2, "A_D1")]),
+    ],
+)
+def test_full_connecting_road_only_holds_its_own_lanes(
+    room_from: int, released: list[tuple[int, str]]
+) -> None:
+    """T56 criterion 1: the example of the spec, with room, or full until the second step."""
+    plan = [
+        Vehicle("A_D1", "D", "right", 0.0, 2.0),  # to B
+        Vehicle("A_D2", "D", "left", 0.1, 2.0),
+        Vehicle("A_U1", "U", "straight", 0.2, 2.0),
+        Vehicle("A_L1", "L", "straight", 0.3, 2.0),  # to B
+        Vehicle("B_R1", "R", "right", 0.4, 2.0),
+    ]
+    calls: list[tuple[int, str]] = []
+
+    class FiveCarsEnv(_FakeEnv):
+        """The five cars of the plan wait at A; ``calls`` notes each release with its step."""
+
+        def waiting_vehicles(self) -> list[Vehicle]:
+            return plan
+
+        def hold_vehicle(self, veh_id: str) -> bool:
+            return True
+
+        def has_room(self, vehicle: Vehicle, released: list[Vehicle]) -> bool:
+            return len(self.turns) >= room_from or vehicle.id not in ("A_D1", "A_L1")
+
+        def release_vehicle(self, veh_id: str) -> None:
+            calls.append((len(self.turns), veh_id))
+
+    config = ControllerConfig(hold_when_full=True, max_steps=2)
+    result = run_controllers([(FiveCarsEnv("A", []), config)])[0]
+
+    assert result.decision_log[0].code == "DDULR"
+    assert calls == released
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+def test_sumo_short_connecting_road_with_hold_when_full(tmp_path: Path) -> None:
+    """T56 criterion 2: on a 100 m road, the 53 crossings end without two cars that conflict."""
+    net_path = build_two_intersection_network(tmp_path, connecting_length=100.0)
+    trips = generate_trips(40, seed=0, arrival_rate=0.3)
+    rou_path = write_trips(trips, tmp_path / "crossing.rou.xml")
+    cfg_path = write_sumocfg(net_path, rou_path, tmp_path / "crossing.sumocfg")
+    pairs: list[tuple[Vehicle, Vehicle]] = []  # cars of two lanes in one junction
+
+    class CheckedEnv(SumoEnv):
+        """``SumoEnv`` that reads its junction after every step."""
+
+        def step(self) -> StepInfo:
+            info = super().step()
+            inside = [
+                Vehicle(r.id, r.lane, r.movement, r.arrival_time, r.crossing_time)
+                for r in self.vehicle_records()
+                if r.id in self.junction_vehicles()
+            ]
+            pairs.extend((a, b) for a, b in itertools.combinations(inside, 2) if a.lane != b.lane)
+            return info
+
+    env_config = SumoEnvConfig(sumocfg=cfg_path, two_way=True)
+    config = ControllerConfig(hold_when_full=True)
+    with CheckedEnv(env_config, "A_") as env_a, CheckedEnv(env_config, "B_", main=env_a) as env_b:
+        results = run_controllers([(env_a, config), (env_b, config)])
+
+    assert pairs
+    assert [(a.id, b.id) for a, b in pairs if vehicles_conflict(a, b)] == []
+    log = [row for result in results for row in result.vehicle_log]
+    assert len(log) == 53
+    assert all(row.exit_time is not None for row in log)
+    assert results[0].steps_run == results[1].steps_run
+    assert [(result.collisions, result.teleports) for result in results] == [(0, 0), (0, 0)]
+
+
+def test_invalid_hold_when_full_raises() -> None:
+    """T56 criterion 3: a ``hold_when_full`` that is not a bool raises ``ValueError``."""
+    with pytest.raises(ValueError, match="^hold_when_full "):
+        ControllerConfig(hold_when_full="yes")

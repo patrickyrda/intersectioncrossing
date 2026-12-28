@@ -112,6 +112,7 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             ("arrival_rate", None),
             ("record_snapshots", False),
             ("two_way", None),
+            ("hold_when_full", False),
         ],
         DecisionRecord: [
             (name, no_default)
