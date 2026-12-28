@@ -1,4 +1,4 @@
-"""Run a grid of hybrid SUMO runs, then label their snapshots into one JSONL dataset.
+"""Run a grid of SUMO runs, then label their snapshots into one JSONL dataset.
 
 See ``specs/snapshot_dataset.md#6-lightweight-collection-script``. The times come from the
 same calibration files as in ``scripts/run_sumo.py``: ``results/calibration.json``, or
@@ -7,7 +7,7 @@ same calibration files as in ``scripts/run_sumo.py``: ``results/calibration.json
 
 Usage, from the repo root with the virtual environment active:
     python scripts/collect_snapshots.py --two-way
-    python scripts/collect_snapshots.py --two-way --seeds 0 1 2
+    python scripts/collect_snapshots.py --two-way --methods hybrid fcfs --seeds 0 1 2
     python scripts/collect_snapshots.py --placeholder-values --arrival-rates 0.2 --seeds 0
 """
 
@@ -20,7 +20,7 @@ from pathlib import Path
 from aim.calibration import CALIBRATION_PATH, CALIBRATION_TWO_WAY_PATH, load_calibration
 from aim.dataset import save_dataset
 from aim.fitness import SWITCH_TIME
-from aim.runner import LOGS_DIR, run_one
+from aim.runner import CONTROLLER_METHODS, LOGS_DIR, run_one
 from aim.snapshot_dataset import build_snapshot_dataset
 from aim.sumo_env import DEFAULT_CROSSING_TIME
 
@@ -30,6 +30,13 @@ logger = logging.getLogger(__name__)
 def build_parser() -> argparse.ArgumentParser:
     """Return the command-line parser with the spec defaults."""
     parser = argparse.ArgumentParser(description="Collect a labelled dataset of SUMO snapshots.")
+    parser.add_argument(
+        "--methods",
+        nargs="+",
+        choices=CONTROLLER_METHODS,
+        default=["hybrid"],
+        help="methods that drive the cars (default: hybrid)",
+    )
     parser.add_argument(
         "--arrival-rates",
         nargs="+",
@@ -86,28 +93,29 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     run_dirs: list[Path] = []
     n_runs = 0
-    for rate in args.arrival_rates:
-        for seed in args.seeds:
-            result = run_one(
-                "hybrid",
-                seed=seed,
-                arrival_rate=rate,
-                crossing_time=crossing_time,
-                switch_time=switch_time,
-                n_cars=args.n_cars,
-                two_way=args.two_way,
-                record_snapshots=True,
-            )
-            n_runs += 1
-            if result.collisions > 0 or result.teleports > 0:
-                logger.warning(
-                    "run %s: %d collisions, %d teleports, run excluded from the dataset",
-                    result.run_id,
-                    result.collisions,
-                    result.teleports,
+    for method in args.methods:
+        for rate in args.arrival_rates:
+            for seed in args.seeds:
+                result = run_one(
+                    method,
+                    seed=seed,
+                    arrival_rate=rate,
+                    crossing_time=crossing_time,
+                    switch_time=switch_time,
+                    n_cars=args.n_cars,
+                    two_way=args.two_way,
+                    record_snapshots=True,
                 )
-            else:
-                run_dirs.append(Path(LOGS_DIR) / result.run_id)
+                n_runs += 1
+                if result.collisions > 0 or result.teleports > 0:
+                    logger.warning(
+                        "run %s: %d collisions, %d teleports, run excluded from the dataset",
+                        result.run_id,
+                        result.collisions,
+                        result.teleports,
+                    )
+                else:
+                    run_dirs.append(Path(LOGS_DIR) / result.run_id)
 
     df = build_snapshot_dataset(run_dirs)
     save_dataset(df, out_path)

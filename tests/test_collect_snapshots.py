@@ -75,15 +75,15 @@ def _patch_script(
             [],
             "results/calibration.json",
             (1.75, 0.65),
-            ([0.1, 0.15, 0.2, 0.25], [0, 1, 2, 3, 4]),
+            (["hybrid"], [0.1, 0.15, 0.2, 0.25], [0, 1, 2, 3, 4]),
             60,
             "data/snapshots_one_way.jsonl",
         ),
         (
-            "--two-way --arrival-rates 0.1 0.3 --seeds 7 8 --n-cars 12".split(),
+            "--two-way --methods fcfs ga --arrival-rates 0.1 0.3 --seeds 7 8 --n-cars 12".split(),
             "results/calibration_two_way.json",
             (2.2, 1.8),
-            ([0.1, 0.3], [7, 8]),
+            (["fcfs", "ga"], [0.1, 0.3], [7, 8]),
             12,
             "data/snapshots_two_way.jsonl",
         ),
@@ -91,7 +91,7 @@ def _patch_script(
             "--placeholder-values --arrival-rates 0.2 --seeds 1 --out other/mine.jsonl".split(),
             None,
             (2.0, 1.0),
-            ([0.2], [1]),
+            (["hybrid"], [0.2], [1]),
             60,
             "other/mine.jsonl",
         ),
@@ -105,7 +105,7 @@ def test_main_runs_the_grid_and_saves_the_dataset(
     argv: list[str],
     calibration: str | None,
     times: tuple[float, float],
-    grid: tuple[list[float], list[int]],
+    grid: tuple[list[str], list[float], list[int]],
     n_cars: int,
     out: str,
 ) -> None:
@@ -121,11 +121,11 @@ def test_main_runs_the_grid_and_saves_the_dataset(
 
     assert script.main(argv) == 0
 
-    rates, seeds = grid
-    expected = [(rate, seed) for rate in rates for seed in seeds]
+    methods, rates, seeds = grid
+    expected = [(m, rate, seed) for m in methods for rate in rates for seed in seeds]
     assert runs == [
         {
-            "method": "hybrid",
+            "method": method,
             "seed": seed,
             "arrival_rate": rate,
             "crossing_time": crossing_time,
@@ -134,9 +134,9 @@ def test_main_runs_the_grid_and_saves_the_dataset(
             "two_way": "--two-way" in argv,
             "record_snapshots": True,
         }
-        for rate, seed in expected
+        for method, rate, seed in expected
     ]
-    run_dirs = [Path("sumo_output") / f"hybrid-r{rate}-s{seed}" for rate, seed in expected]
+    run_dirs = [Path("sumo_output") / f"{m}-r{rate}-s{seed}" for m, rate, seed in expected]
     assert builds == [(run_dirs, {})]
     assert len(load_dataset(tmp_path / out)) == 3
 

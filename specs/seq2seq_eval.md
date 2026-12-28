@@ -290,7 +290,8 @@ CLI arguments:
 - **Stage 1 (collect):**
   - `--dataset` (`Path | None`, default `None`): if provided, **skips Stage 1**
     and uses this existing JSONL directly;
-  - `--collect-rates` (`nargs="+"`, `type=float`, default `[0.1, 0.15, 0.2, 0.25]`),
+  - `--collect-methods` (`nargs="+"`, default `["hybrid"]`),
+    `--collect-rates` (`nargs="+"`, `type=float`, default `[0.1, 0.15, 0.2, 0.25]`),
     `--collect-seeds` (`nargs="+"`, `type=int`, default `[0, 1, 2, 3, 4]`),
     `--collect-n-cars` (`int`, default `60`);
 - **Stage 2 (train):**

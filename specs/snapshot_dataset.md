@@ -30,7 +30,7 @@ Code is split by concern:
   builds the JSONL dataset (reusing `save_dataset` and `load_dataset` from
   `src/aim/dataset.py`);
 - `scripts/collect_snapshots.py`: lightweight CLI running `run_one` over a grid
-  of seeds and arrival rates (`"hybrid"` runs, `record_snapshots=True`), then
+  of methods, seeds and arrival rates with `record_snapshots=True`, then
   building the labelled JSONL file.
 
 ## 1. Raw snapshots recorded during SUMO runs
@@ -305,6 +305,8 @@ Follows [specs/README.md](README.md): launches every SUMO simulation through
 or `run_controller` directly.
 
 CLI arguments:
+- `--methods`: `nargs="+"`, choices `("fcfs", "ga", "hybrid")`, default
+  `["hybrid"]` (e.g. `--methods hybrid` or `--methods hybrid fcfs`);
 - `--arrival-rates`: `nargs="+"`, `type=float`, default `[0.1, 0.15, 0.2, 0.25]`;
 - `--seeds`: `nargs="+"`, `type=int`, default `[0, 1, 2, 3, 4]`;
 - `--n-cars`: `type=int`, default `60`;
@@ -319,9 +321,10 @@ CLI arguments:
 Steps:
 1. Resolve `(crossing_time, switch_time)` identically to `scripts/run_sumo.py`
    (`--placeholder-values` or `load_calibration(...)`), and resolve `out_path`.
-2. For each `rate` in `--arrival-rates`, `seed` in `--seeds`:
+2. For each `method` in `--methods`, `rate` in `--arrival-rates`, `seed` in
+   `--seeds`:
    - call
-     `result = run_one("hybrid", seed=seed, arrival_rate=rate, crossing_time=crossing_time, switch_time=switch_time, n_cars=n_cars, two_way=two_way, record_snapshots=True)`;
+     `result = run_one(method, seed=seed, arrival_rate=rate, crossing_time=crossing_time, switch_time=switch_time, n_cars=n_cars, two_way=two_way, record_snapshots=True)`;
    - if `result.collisions > 0 or result.teleports > 0`, log a warning naming
      `result.run_id` and skip this run;
    - otherwise append `Path(LOGS_DIR) / result.run_id` to `run_dirs`.
