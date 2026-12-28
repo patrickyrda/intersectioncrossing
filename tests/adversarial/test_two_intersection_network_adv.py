@@ -1,14 +1,22 @@
 """Adversarial tests for two intersections (specs/sumo_env.md#two-intersections-stage-3)."""
 
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from aim import runner, two_intersection_network
 from aim.controller import ControllerConfig, run_controller
 from aim.model import Vehicle
 from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, find_sumo
 from aim.sumo_network import find_netconvert, write_sumocfg
-from aim.two_intersection_network import Trip, build_two_intersection_network, write_trips
+from aim.two_intersection_network import (
+    Trip,
+    build_two_intersection_network,
+    generate_trips,
+    write_trips,
+)
 
 
 def _sumo_available() -> bool:
@@ -135,3 +143,84 @@ def test_full_connecting_road_keeps_the_plan_order() -> None:
     # Step 1: D1 takes the last place. Step 2: L1 is too early to count as "no room", so it
     # still holds U1 and R1. Step 3: only U1 can go. Step 4: L1 is again before R1.
     assert released == [(1, "D1"), (3, "U1"), (4, "D2")]
+
+
+def test_every_setting_reaches_the_two_intersections(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Risk: a setting is only in the ``run_id``, so the run is not the one of its folder name.
+
+    The author's tests run FCFS on 400 m without holding cars, which are the default values,
+    and replace the whole run by a fake for the other options: they still pass if both
+    controllers never get the method or ``hold_when_full``, or if the road is always 400 m.
+    """
+    monkeypatch.chdir(tmp_path)
+    opened: list[SumoEnv] = []
+    launched: list[tuple[SumoEnv, ControllerConfig]] = []
+    saved: list[object] = []
+
+    class IdleEnv(SumoEnv):
+        """``SumoEnv`` that notes its settings and never starts SUMO."""
+
+        def __init__(self, config: SumoEnvConfig, prefix: str = "", main: object = None) -> None:
+            self.settings = (config, prefix, main)
+            opened.append(self)
+
+        def start(self) -> None:
+            pass
+
+        close = start
+
+    def fake_run(runs: list[tuple[SumoEnv, ControllerConfig]]) -> list[SimpleNamespace]:
+        """Note the settings of both controllers and return one result for each."""
+        launched.extend(runs)
+        return [SimpleNamespace(run_id=config.run_id) for _, config in runs]
+
+    monkeypatch.setattr(two_intersection_network, "compile_network", lambda *paths: paths[-1])
+    monkeypatch.setattr(runner, "SumoEnv", IdleEnv)
+    monkeypatch.setattr(runner, "run_controllers", fake_run)
+    monkeypatch.setattr(runner, "save_run_logs", lambda result, out_dir: saved.append(result))
+    times = {"crossing_time": 2.200000000000003, "switch_time": 1.7999999999999972}
+    demand = {"seed": 3, "arrival_rate": 0.3, "n_cars": 12}
+
+    results = runner.run_two_intersections(
+        "hybrid", **demand, **times, connecting_length=150.5, hold_when_full=True
+    )
+
+    run_id = "two_intersections-c150.5-hold-hybrid-r0.3-n12-ct2.2-st1.8-s3"
+    scenario = Path("sumo") / "runs" / run_id
+    env_config = SumoEnvConfig(
+        sumocfg=scenario / "crossing.sumocfg",
+        crossing_time=times["crossing_time"],
+        seed=3,
+        two_way=True,
+    )
+    env_a, env_b = opened
+    assert env_a.settings == (env_config, "A_", None)
+    assert env_b.settings == (env_config, "B_", env_a)
+    assert [env for env, _ in launched] == [env_a, env_b]
+    assert [config for _, config in launched] == [
+        ControllerConfig(
+            method="hybrid",
+            switch_time=times["switch_time"],
+            seed=3,
+            arrival_rate=0.3,
+            run_id=f"{run_id}-{name}",
+            two_way=True,
+            hold_when_full=True,
+        )
+        for name in ("A", "B")
+    ]
+    assert saved == results
+    nodes = {
+        node.attrib["id"]: node for node in ET.parse(scenario / "crossing.nod.xml").iter("node")
+    }
+    assert float(nodes["B_J"].attrib["x"]) - float(nodes["A_J"].attrib["x"]) == 150.5
+
+    # The same demand gives the same cars with the other method, road and option.
+    other = runner.run_two_intersections("fcfs", **demand, **times)[0].run_id.removesuffix("-A")
+    assert other == "two_intersections-c400-fcfs-r0.3-n12-ct2.2-st1.8-s3"
+    cars = write_trips(generate_trips(12, seed=3, arrival_rate=0.3), Path("expected.rou.xml"))
+    for name in (run_id, other):
+        route_file = scenario.with_name(name) / "crossing.rou.xml"
+        assert route_file.read_bytes() == cars.read_bytes()
