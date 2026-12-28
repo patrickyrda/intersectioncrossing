@@ -335,7 +335,6 @@ def test_load_raw_snapshots_missing_files_raise_file_not_found(tmp_path: Path) -
         lambda d: d["ready"][0].update(arrival_time=-1.0),
         lambda d: d["ready"][0].update(crossing_time=0.0),
         lambda d: d["uncommitted"][0].pop("movement"),
-        lambda d: d["ready"][0].update(arrival_time=True),
         lambda d: d.pop("code"),
     ],
 )

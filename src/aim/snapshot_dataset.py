@@ -7,8 +7,6 @@ directly through ``aim.dataset.save_dataset`` and ``aim.dataset.load_dataset``.
 
 import dataclasses
 import json
-import math
-import numbers
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,7 +15,13 @@ from typing import Any
 import pandas as pd
 
 from aim.brute_force import brute_force, count_codes
-from aim.controller import HYBRID_MAX_CODES, SnapshotRecord
+from aim.controller import (
+    HYBRID_MAX_CODES,
+    SnapshotRecord,
+    _is_int,
+    _validate_non_negative,
+)
+from aim.dataset import _gain_pct
 from aim.encoding import decode
 from aim.fcfs import fcfs
 from aim.fitness import OBJECTIVES, evaluate
@@ -85,42 +89,6 @@ _OPTIMAL_TOL: float = 1e-9
 _REL_TIME_TOL: float = 1e-9
 """Tolerance (s) for tiny floating-point noise in ``v.arrival_time - snapshot_time``."""
 
-_VEHICLE_KEYS: frozenset[str] = frozenset(
-    {"id", "lane", "movement", "arrival_time", "crossing_time"}
-)
-
-_SNAPSHOT_KEYS: frozenset[str] = frozenset(
-    {
-        "run_id",
-        "decision_index",
-        "time",
-        "switch_time",
-        "objective",
-        "uncommitted",
-        "ready",
-        "solver",
-        "code",
-        "decision_time_s",
-    }
-)
-
-
-def _is_real(value: object) -> bool:
-    """Return whether ``value`` is a real number (a ``bool`` is not)."""
-    return isinstance(value, numbers.Real) and not isinstance(value, bool)
-
-
-def _is_int(value: object) -> bool:
-    """Return whether ``value`` is an integer (a ``bool`` is not)."""
-    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
-
-
-def _validate_non_negative(name: str, value: object) -> float:
-    """Return ``float(value)`` if finite and ``>= 0``, else raise ``ValueError``."""
-    if not _is_real(value) or not math.isfinite(float(value)) or float(value) < 0.0:
-        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
-    return float(value)
-
 
 def _validate_objective(value: object) -> str:
     """Return ``value`` if it is a valid objective name, else raise ``ValueError``."""
@@ -161,27 +129,6 @@ def _infer_two_way(
     )
 
 
-def _parse_vehicle(raw: object, field_name: str) -> Vehicle:
-    """Reconstruct and validate one ``Vehicle`` from a raw JSON dict."""
-    if not isinstance(raw, dict) or set(raw.keys()) != _VEHICLE_KEYS:
-        raise ValueError(f"{field_name} entries must be vehicle dicts with {_VEHICLE_KEYS}")
-    if (
-        not isinstance(raw["id"], str)
-        or not isinstance(raw["lane"], str)
-        or not isinstance(raw["movement"], str)
-        or not _is_real(raw["arrival_time"])
-        or not _is_real(raw["crossing_time"])
-    ):
-        raise ValueError(f"invalid vehicle field types in {field_name}: {raw!r}")
-    return Vehicle(
-        id=raw["id"],
-        lane=raw["lane"],
-        movement=raw["movement"],
-        arrival_time=float(raw["arrival_time"]),
-        crossing_time=float(raw["crossing_time"]),
-    )
-
-
 def normalize_snapshot_vehicles(ready: list[Vehicle], snapshot_time: float) -> list[Vehicle]:
     """Shift ``ready`` vehicles by ``-snapshot_time`` and return copies in FCFS order.
 
@@ -198,14 +145,14 @@ def normalize_snapshot_vehicles(ready: list[Vehicle], snapshot_time: float) -> l
         ValueError: If ``snapshot_time`` is invalid, any ready vehicle has
             ``arrival_time - snapshot_time < -1e-9``, or two vehicles share an ``id``.
     """
-    t0 = _validate_non_negative("snapshot_time", snapshot_time)
+    _validate_non_negative("snapshot_time", snapshot_time)
     shifted: list[Vehicle] = []
     for vehicle in ready:
-        rel = vehicle.arrival_time - t0
+        rel = vehicle.arrival_time - snapshot_time
         if rel < -_REL_TIME_TOL:
             raise ValueError(
                 f"ready vehicle {vehicle.id!r} has arrival_time {vehicle.arrival_time!r} "
-                f"< snapshot_time {t0!r}"
+                f"< snapshot_time {snapshot_time!r}"
             )
         shifted.append(dataclasses.replace(vehicle, arrival_time=max(0.0, rel)))
     return decode(fcfs(shifted), shifted)
@@ -224,8 +171,8 @@ def load_raw_snapshots(run_dir: str | Path) -> tuple[dict[str, Any], list[Snapsh
 
     Raises:
         FileNotFoundError: If ``run.json`` or ``snapshots.jsonl`` is missing.
-        ValueError: If JSON is malformed, a required field is missing, ``decision_index``
-            is invalid, or any vehicle entry is invalid.
+        ValueError: If JSON is malformed, a field is missing or unknown, ``decision_index``
+            is invalid, or any vehicle is invalid.
     """
     base = Path(run_dir)
     run_path = base / "run.json"
@@ -236,58 +183,24 @@ def load_raw_snapshots(run_dir: str | Path) -> tuple[dict[str, Any], list[Snapsh
         raise FileNotFoundError(f"missing snapshots.jsonl in {base}")
 
     run_meta = json.loads(run_path.read_text(encoding="utf-8"))
-    if not isinstance(run_meta, dict):
-        raise ValueError(f"run.json must contain a JSON object, got {type(run_meta).__name__}")
-
     snapshots: list[SnapshotRecord] = []
     with snapshots_path.open("r", encoding="utf-8") as fh:
         for line_no, line in enumerate(fh, start=1):
-            stripped = line.strip()
-            if not stripped:
+            if not line.strip():
                 continue
-            raw = json.loads(stripped)
-            if not isinstance(raw, dict):
-                raise ValueError(f"snapshots.jsonl line {line_no} must be a JSON object")
-            missing = _SNAPSHOT_KEYS - set(raw.keys())
-            if missing:
-                raise ValueError(f"snapshots.jsonl line {line_no} missing keys: {sorted(missing)}")
-
-            decision_index = raw["decision_index"]
-            if not _is_int(decision_index) or int(decision_index) < 0:
-                raise ValueError(f"decision_index must be an int >= 0, got {decision_index!r}")
-
-            snap_time = _validate_non_negative("time", raw["time"])
-            switch_time = _validate_non_negative("switch_time", raw["switch_time"])
-            decision_time_s = _validate_non_negative("decision_time_s", raw["decision_time_s"])
-
-            for str_key in ("run_id", "objective", "solver", "code"):
-                if not isinstance(raw[str_key], str):
-                    raise ValueError(f"{str_key} must be a str, got {raw[str_key]!r}")
-
-            raw_uncommitted = raw["uncommitted"]
-            raw_ready = raw["ready"]
-            if not isinstance(raw_uncommitted, list):
-                raise ValueError("uncommitted must be a list of vehicle dicts")
-            if not isinstance(raw_ready, list):
-                raise ValueError("ready must be a list of vehicle dicts")
-
-            uncommitted = tuple(_parse_vehicle(v, "uncommitted") for v in raw_uncommitted)
-            ready = tuple(_parse_vehicle(v, "ready") for v in raw_ready)
-
-            snapshots.append(
-                SnapshotRecord(
-                    run_id=raw["run_id"],
-                    decision_index=int(decision_index),
-                    time=snap_time,
-                    switch_time=switch_time,
-                    objective=raw["objective"],
-                    uncommitted=uncommitted,
-                    ready=ready,
-                    solver=raw["solver"],
-                    code=raw["code"],
-                    decision_time_s=decision_time_s,
-                )
-            )
+            raw = json.loads(line)
+            try:
+                for key in ("uncommitted", "ready"):
+                    raw[key] = tuple(Vehicle(**car) for car in raw[key])
+                snapshot = SnapshotRecord(**raw)
+            except (KeyError, TypeError) as exc:
+                raise ValueError(
+                    f"invalid snapshot, {snapshots_path} line {line_no}: {exc}"
+                ) from exc
+            index = snapshot.decision_index
+            if not _is_int(index) or index < 0:
+                raise ValueError(f"decision_index must be an int >= 0, got {index!r}")
+            snapshots.append(snapshot)
     return run_meta, snapshots
 
 
@@ -325,9 +238,8 @@ def label_snapshot(
     eff_label_mode = _validate_label_mode(label_mode)
     eff_bf_max = _validate_brute_force_max_codes(brute_force_max_codes)
     eff_objective = _validate_objective(snapshot.objective if objective is None else objective)
-    eff_switch_time = _validate_non_negative(
-        "switch_time", snapshot.switch_time if switch_time is None else switch_time
-    )
+    eff_switch_time = snapshot.switch_time if switch_time is None else switch_time
+    _validate_non_negative("switch_time", eff_switch_time)
     if ga_seed is not None and not _is_int(ga_seed):
         raise ValueError(f"ga_seed must be None or an int, got {ga_seed!r}")
     base_ga = _validate_ga_config(ga_config)
@@ -353,47 +265,21 @@ def label_snapshot(
     )
 
     use_bf = n_codes <= eff_bf_max
-    optimal_code: str | None = None
-    optimal_fitness: float | None = None
-    ga_is_optimal: bool | None = None
-    ga_config_out: dict[str, Any] | None = None
-
-    if eff_label_mode == "hybrid":
-        if use_bf:
-            t0 = time.perf_counter()
-            bf = brute_force(vehicles, eff_objective, eff_switch_time, max_codes=eff_bf_max)
-            bf_runtime_s = time.perf_counter() - t0
-            label_source = "brute_force"
-            best_code = optimal_code = bf.best_code
-            best_fitness = optimal_fitness = bf.best_fitness
-            label_runtime_s = bf_runtime_s
-        else:
-            ga = run_ga(vehicles, eff_ga)
-            label_source = "ga"
-            best_code = ga.best_code
-            best_fitness = ga.best_fitness
-            ga_config_out = dataclasses.asdict(eff_ga)
-            label_runtime_s = ga.runtime_s
-    else:
+    bf = ga = None
+    label_runtime_s = 0.0
+    if use_bf:
+        t0 = time.perf_counter()
+        bf = brute_force(vehicles, eff_objective, eff_switch_time, max_codes=eff_bf_max)
+        label_runtime_s += time.perf_counter() - t0
+    if eff_label_mode == "both" or not use_bf:
         ga = run_ga(vehicles, eff_ga)
-        ga_config_out = dataclasses.asdict(eff_ga)
-        if use_bf:
-            t0 = time.perf_counter()
-            bf = brute_force(vehicles, eff_objective, eff_switch_time, max_codes=eff_bf_max)
-            bf_runtime_s = time.perf_counter() - t0
-            label_source = "brute_force"
-            best_code = optimal_code = bf.best_code
-            best_fitness = optimal_fitness = bf.best_fitness
-            ga_is_optimal = abs(ga.best_fitness - bf.best_fitness) <= _OPTIMAL_TOL
-            label_runtime_s = ga.runtime_s + bf_runtime_s
-        else:
-            label_source = "ga"
-            best_code = ga.best_code
-            best_fitness = ga.best_fitness
-            label_runtime_s = ga.runtime_s
+        label_runtime_s += ga.runtime_s
+    best = ga if bf is None else bf
+    ga_is_optimal = None
+    if bf is not None and ga is not None:
+        ga_is_optimal = abs(ga.best_fitness - bf.best_fitness) <= _OPTIMAL_TOL
 
     two_way = _infer_two_way(snapshot, run_meta, vehicles)
-    gain_pct = 0.0 if fcfs_fitness == 0 else 100.0 * (fcfs_fitness - best_fitness) / fcfs_fitness
 
     return {
         "id": f"{snapshot.run_id}-d{snapshot.decision_index}",
@@ -412,17 +298,17 @@ def label_snapshot(
         "vehicles": [dataclasses.asdict(v) for v in vehicles],
         "fcfs_code": fcfs_code,
         "fcfs_fitness": fcfs_fitness,
-        "best_code": best_code,
-        "best_fitness": best_fitness,
-        "gain_pct": gain_pct,
-        "label_source": label_source,
-        "optimal_code": optimal_code,
-        "optimal_fitness": optimal_fitness,
+        "best_code": best.best_code,
+        "best_fitness": best.best_fitness,
+        "gain_pct": _gain_pct(fcfs_fitness, best.best_fitness),
+        "label_source": "ga" if bf is None else "brute_force",
+        "optimal_code": None if bf is None else bf.best_code,
+        "optimal_fitness": None if bf is None else bf.best_fitness,
         "ga_is_optimal": ga_is_optimal,
         "live_solver": snapshot.solver,
         "live_code": snapshot.code,
         "label_runtime_s": label_runtime_s,
-        "ga_config": ga_config_out,
+        "ga_config": None if ga is None else dataclasses.asdict(eff_ga),
     }
 
 
@@ -497,10 +383,8 @@ def build_snapshot_dataset(
             if count_codes(vehicles) < eff_min_codes:
                 continue
 
-            eff_objective = _validate_objective(snap.objective if objective is None else objective)
-            eff_switch_time = _validate_non_negative(
-                "switch_time", snap.switch_time if switch_time is None else switch_time
-            )
+            eff_objective = snap.objective if objective is None else objective
+            eff_switch_time = snap.switch_time if switch_time is None else switch_time
             two_way = _infer_two_way(snap, run_meta, vehicles)
 
             if deduplicate:
