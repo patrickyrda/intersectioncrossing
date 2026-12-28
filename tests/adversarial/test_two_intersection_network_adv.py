@@ -224,3 +224,50 @@ def test_every_setting_reaches_the_two_intersections(
     for name in (run_id, other):
         route_file = scenario.with_name(name) / "crossing.rou.xml"
         assert route_file.read_bytes() == cars.read_bytes()
+
+
+def test_lights_run_keeps_the_normal_driving_rules(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Risk: with lights, the cars turning left no longer give way to the oncoming cars.
+
+    With ``disable_right_of_way=True``, the author's SUMO test still passes and there is no
+    collision, but the mean waiting time is 0.7 to 3.5 s too low (seeds 0 to 2, 60 cars): the
+    reference is wrong and nothing shows it. The same test does not see swapped ``run_id``.
+    """
+    monkeypatch.chdir(tmp_path)
+    opened: list[tuple[str, bool]] = []
+
+    class EmptyEnv(SumoEnv):
+        """``SumoEnv`` without any car, which notes its driving rules and never starts SUMO."""
+
+        def __init__(
+            self, config: SumoEnvConfig, prefix: str = "", main: SumoEnv | None = None
+        ) -> None:
+            super().__init__(config, prefix, main)
+            self._total_teleports = len(opened)  # tells A (0) from B (1) in the results
+            opened.append((prefix, config.disable_right_of_way))
+
+        def start(self) -> None:
+            pass
+
+        close = start
+
+        def is_done(self) -> bool:
+            return True
+
+    def fake_build(out_dir: Path, *args: object, **kwargs: object) -> Path:
+        """Return the path of the network without compiling it."""
+        return out_dir / "crossing.net.xml"
+
+    monkeypatch.setattr(runner, "build_two_intersection_network", fake_build)
+    monkeypatch.setattr(runner, "SumoEnv", EmptyEnv)
+
+    results = runner.run_two_intersections("traffic_lights", 3, 0.3, 2.2, 1.8, n_cars=12)
+
+    assert opened == [("A_", False), ("B_", False)]
+    run_id = "two_intersections-c400-traffic_lights-r0.3-n12-ct2.2-st1.8-s3"
+    assert [(r.run_id, r.teleports, r.seed, r.arrival_rate) for r in results] == [
+        (f"{run_id}-A", 0, 3, 0.3),
+        (f"{run_id}-B", 1, 3, 0.3),
+    ]
