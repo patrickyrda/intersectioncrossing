@@ -11,6 +11,7 @@ import math
 import numbers
 import time
 from collections import Counter
+from collections.abc import Generator
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,10 @@ __all__ = [
     "RunResult",
     "SnapshotRecord",
     "VehicleLogRow",
+    "control_steps",
     "ready_vehicles",
     "run_controller",
+    "run_controllers",
     "save_run_logs",
     "solve_snapshot",
 ]
@@ -341,8 +344,13 @@ def solve_snapshot(
     return code, solver, order, decision_time_s
 
 
-def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunResult:
+def control_steps(
+    env: SumoEnv, config: ControllerConfig | None = None
+) -> Generator[None, None, RunResult]:
     """Drive an already-started ``SumoEnv`` until done or ``config.max_steps`` steps.
+
+    Pauses before each step, so that several controllers can take turns: each ``next()``
+    runs until the next pause, and the last one ends the generator with its result.
 
     Applies event-driven replanning from the real junction state (via ``ready_vehicles``)
     and releases together the cars that do not conflict: a car goes only when it conflicts
@@ -373,6 +381,7 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
     duration_s = 0.0
 
     while not env.is_done() and steps_run < cfg.max_steps:
+        yield  # pause until the next turn
         # 1. Advance
         step_info = env.step()
         t = step_info.time
@@ -538,6 +547,47 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
         two_way=cfg.two_way,
         snapshot_log=snapshot_log,
     )
+
+
+def run_controllers(runs: list[tuple[SumoEnv, ControllerConfig | None]]) -> list[RunResult]:
+    """Run one controller per environment, one step each in turn, until all are finished.
+
+    Args:
+        runs: The environment and the settings of each controller (see ``control_steps``).
+            The environment that moves the simulation must be first.
+
+    Returns:
+        The ``RunResult`` of each controller, in the order of ``runs``.
+
+    Raises:
+        SumoError: If an environment is not running or a SUMO/TraCI error occurs.
+    """
+    loops = [control_steps(env, config) for env, config in runs]
+    results: dict[int, RunResult] = {}
+    while len(results) < len(loops):
+        for i, loop in enumerate(loops):
+            if i not in results:
+                try:
+                    next(loop)
+                except StopIteration as finished:
+                    results[i] = finished.value
+    return [results[i] for i in range(len(loops))]
+
+
+def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunResult:
+    """Run one controller alone until the end: ``run_controllers`` with a single pair.
+
+    Args:
+        env: Running ``SumoEnv`` (or compatible test double).
+        config: Controller settings; ``None`` uses ``ControllerConfig()``.
+
+    Returns:
+        A ``RunResult`` with run metadata and raw KPI logs.
+
+    Raises:
+        SumoError: If ``env`` is not running or a SUMO/TraCI error occurs.
+    """
+    return run_controllers([(env, config)])[0]
 
 
 def _csv_opt(value: float | None) -> float | str:

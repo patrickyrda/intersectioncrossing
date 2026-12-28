@@ -1,5 +1,6 @@
 """Tests for two intersections (specs/two_intersection_network.md, specs/sumo_env.md)."""
 
+import itertools
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -7,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from aim.compatibility import vehicles_conflict
+from aim.controller import ControllerConfig, run_controllers
 from aim.model import Vehicle
-from aim.sumo_env import SumoEnv, SumoEnvConfig, find_sumo
+from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, find_sumo
 from aim.sumo_network import NetworkConfig, find_netconvert, write_sumocfg
 from aim.two_intersection_network import (
     Trip,
@@ -145,3 +148,77 @@ def test_invalid_prefix_raises(prefix: str, two_way: bool, name: str) -> None:
     """T54 criterion 3: an unknown prefix, or a prefix on one-way roads, raises ``ValueError``."""
     with pytest.raises(ValueError, match=f"^{name} "):
         SumoEnv(SumoEnvConfig(sumocfg=Path("crossing.sumocfg"), two_way=two_way), prefix=prefix)
+
+
+# --- Two controllers that take turns (specs/controller.md#run_controllers-taking-turns) ---
+
+
+class _FakeEnv:
+    """Road without cars: ``turns`` notes who steps, and only the steps of A move the time."""
+
+    total_collisions = 0
+    total_teleports = 0
+
+    def __init__(self, name: str, turns: list[str]) -> None:
+        self.name = name
+        self.turns = turns
+
+    def is_done(self) -> bool:
+        return self.turns.count("A") == 3
+
+    def step(self) -> StepInfo:
+        self.turns.append(self.name)
+        return StepInfo(self.turns.count("A") * 0.1, {}, 0, 0, 0)
+
+    def waiting_vehicles(self) -> list[Vehicle]:
+        return []
+
+    junction_vehicles = vehicle_records = queue_records = waiting_vehicles
+
+
+def test_two_controllers_take_turns() -> None:
+    """T55 criterion 1: A and B step in turn, stop together, and keep the order of the list."""
+    turns: list[str] = []
+    runs = [(_FakeEnv(name, turns), ControllerConfig(run_id=name)) for name in ("A", "B")]
+
+    results = run_controllers(runs)
+
+    assert turns == ["A", "B", "A", "B", "A", "B"]
+    assert [(result.run_id, result.steps_run) for result in results] == [("A", 3), ("B", 3)]
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+def test_sumo_two_controllers_cross_every_car(tmp_path: Path) -> None:
+    """T55 criterion 2: the 53 crossings end, and never two cars that conflict at A or at B."""
+    net_path = build_two_intersection_network(tmp_path, connecting_length=400.0)
+    trips = generate_trips(40, seed=0, arrival_rate=0.3)
+    rou_path = write_trips(trips, tmp_path / "crossing.rou.xml")
+    cfg_path = write_sumocfg(net_path, rou_path, tmp_path / "crossing.sumocfg")
+    together: list[tuple[float, Vehicle, Vehicle]] = []  # cars of two lanes in one junction
+
+    class CheckedEnv(SumoEnv):
+        """``SumoEnv`` that reads its junction after every step."""
+
+        def step(self) -> StepInfo:
+            info = super().step()
+            cars = {
+                r.id: Vehicle(r.id, r.lane, r.movement, r.arrival_time, r.crossing_time)
+                for r in self.vehicle_records()
+            }
+            inside = [cars[veh_id] for veh_id in self.junction_vehicles()]
+            for a, b in itertools.combinations(inside, 2):
+                if a.lane != b.lane:
+                    together.append((info.time, a, b))
+            return info
+
+    config = SumoEnvConfig(sumocfg=cfg_path, two_way=True)
+    with CheckedEnv(config, "A_") as env_a, CheckedEnv(config, "B_", main=env_a) as env_b:
+        results = run_controllers([(env_a, ControllerConfig()), (env_b, ControllerConfig())])
+
+    assert together
+    assert [(t, a.id, b.id) for t, a, b in together if vehicles_conflict(a, b)] == []
+    log = [row for result in results for row in result.vehicle_log]
+    assert len(log) == 53
+    assert all(row.exit_time is not None for row in log)
+    assert [(result.collisions, result.teleports) for result in results] == [(0, 0), (0, 0)]
