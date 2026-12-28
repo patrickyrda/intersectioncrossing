@@ -136,8 +136,9 @@ In `src/aim/runner.py`:
 
 `run_two_intersections(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, connecting_length: float = CONNECTING_LENGTH, hold_when_full: bool = False) -> list[RunResult]`
 
-1. Validates `method`: `"fcfs"`, `"ga"` or `"hybrid"`, otherwise `ValueError` naming
-   `method`, before building anything.
+1. Before building anything, validates `method`: `"fcfs"`, `"ga"`, `"hybrid"` or
+   `"traffic_lights"`, otherwise `ValueError` naming `method`. With `"traffic_lights"`,
+   `hold_when_full=True` raises `ValueError` naming `hold_when_full`: a light holds no car.
 2. Builds the scenario in `sumo/runs/<run_id>/`
    ([two_intersection_network.md](two_intersection_network.md)):
    `build_two_intersection_network(dir, connecting_length=connecting_length)`,
@@ -149,6 +150,12 @@ In `src/aim/runner.py`:
    `run_id`: `f"{run_id}-A"` and `f"{run_id}-B"`. It passes `method`, `switch_time`,
    `seed`, `arrival_rate`, `hold_when_full` and `two_way=True`.
 5. Saves both results with `save_run_logs` and returns them: `[A, B]`.
+
+With `"traffic_lights"`, three things change, as in `run_one`: the network is built with
+`NetworkConfig(two_way=True, junction_type="traffic_light")`, the environments use
+`disable_right_of_way=False`, and step 4 calls
+`run_baselines([env_a, env_b], [f"{run_id}-A", f"{run_id}-B"], seed, arrival_rate)`
+([baseline_lights.md](baseline_lights.md#two-intersections-stage-3)).
 
 So each intersection has its own folder, `sumo_output/<run_id>-A/` and
 `sumo_output/<run_id>-B/`, with the usual files. The `run_id` column says which
@@ -247,6 +254,8 @@ For Stage 3:
    [sumo_env.md](sumo_env.md#suggested-tickets) and
    [controller.md](controller.md#suggested-tickets), and the `two_way` field of
    `ControllerConfig` (snapshot recording ticket).
+   `"traffic_lights"` comes with the next ticket, in
+   [baseline_lights.md](baseline_lights.md#suggested-tickets).
    Every existing test keeps passing unchanged.
 
 ## Not in this spec
@@ -257,8 +266,7 @@ For Stage 3:
   it. The weights would then also go into the `run_id`.
 - Measuring the two-way values and writing `results/calibration_two_way.json`:
   Stage-2 update of [calibration.md](calibration.md).
-- Two intersections with `"seq2seq"`, with snapshot recording or with traffic lights:
-  later updates.
+- Two intersections with `"seq2seq"` or with snapshot recording: later updates.
 - Batch snapshot collection and offline labelling for Seq2Seq:
   [snapshot_dataset.md](snapshot_dataset.md).
 - Seq2Seq training and checkpoint format: [seq2seq.md](seq2seq.md); offline and

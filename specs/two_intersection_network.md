@@ -44,6 +44,7 @@ never more.
 | `ENTRY_EDGES: tuple[str, ...]` | `("A_L_in", "A_U_in", "A_D_in", "B_R_in", "B_U_in", "B_D_in")`: the 6 outer roads where new cars enter |
 | `CONNECTING_LENGTH: float` | `400.0`: distance (m) between the centres of `A_J` and `B_J` |
 | `MIN_CONNECTING_LENGTH: float` | `100.0` |
+| `LIGHT_OFFSET: float` | `2.0`: with traffic lights, how much later (s) B turns green than A |
 
 **Why 400 m:** each half of the connecting road is then 200 m, like every other
 road, so each intersection is identical to the stage-2 one and the two-way
@@ -62,7 +63,7 @@ The last column is `int(sum of the two lane lengths / 7.5)`: a car takes 7.5 m
 (5 m plus a 2.5 m gap).
 
 ## `build_two_intersection_network`
-`build_two_intersection_network(out_dir: str | Path, config: NetworkConfig | None = None, connecting_length: float = CONNECTING_LENGTH) -> Path`
+`build_two_intersection_network(out_dir: str | Path, config: NetworkConfig | None = None, connecting_length: float = CONNECTING_LENGTH, light_offset: float = LIGHT_OFFSET) -> Path`
 
 1. Calls `write_plain_xml(out_dir, config)`: the three files of one intersection.
 2. Makes two copies of their content, with the prefix added to every node and
@@ -73,12 +74,16 @@ The last column is `int(sum of the two lane lengths / 7.5)`: a car takes 7.5 m
    `toLane="0"`).
 5. Overwrites the three files (`crossing.nod.xml`, `crossing.edg.xml`,
    `crossing.con.xml`), compiles them and returns the path of `crossing.net.xml`.
+6. Only with `config.junction_type == "traffic_light"`: before returning, writes
+   `offset="<light_offset>"` on the `<tlLogic id="B_J">` of `crossing.net.xml`
+   ([baseline_lights.md](baseline_lights.md#a-small-delay-between-the-two-lights)).
 
 Rules:
 - `config = None` uses `NetworkConfig(two_way=True)`. `config.two_way = False`
   raises `ValueError` naming `two_way`.
 - `connecting_length` must be finite and `>= MIN_CONNECTING_LENGTH`, otherwise
   `ValueError` naming `connecting_length`.
+- `light_offset` must be finite and `>= 0`, otherwise `ValueError` naming `light_offset`.
 - `config.junction_type` applies to both intersections, so `"traffic_light"`
   gives a light at A and one at B.
 - `config.road_length` is the length of the 6 outer roads only.
@@ -170,7 +175,8 @@ With SUMO (`@pytest.mark.sumo`):
   without any warning.
 
 ## Suggested ticket
-1. Two-intersection scenario: this whole spec.
+1. Two-intersection scenario: this whole spec, except `light_offset`, which comes with the
+   lights ([baseline_lights.md](baseline_lights.md#suggested-tickets)).
    Files: `src/aim/two_intersection_network.py`, `src/aim/sumo_network.py`
    (only `compile_network`), `tests/test_two_intersection_network.py`.
    Depends on: nothing.
