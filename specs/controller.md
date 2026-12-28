@@ -64,7 +64,7 @@ naming the field (in `__post_init__`):
 | `two_way` | `bool \| None` | `None` | network-mode metadata copied into `RunResult` and `run.json` (never alters controller logic) | `None` or `bool` |
 | `seq2seq_predictor` | `Seq2SeqPredictorFn \| None` | `None` | callable `(ready, switch_time) -> code` used when `method == "seq2seq"`; never serialized into `RunResult` or `run.json` ([seq2seq.md](seq2seq.md)) | required callable when `method == "seq2seq"`, else `None` or callable |
 | `seq2seq_model_id` | `str \| None` | `None` | checkpoint identifier metadata copied into `RunResult` and `run.json` | `None`, or non-empty `str` with no `/` or `\` |
-| `hold_when_full` | `bool` | `False` | stage 3: hold the cars that go to the other intersection while the connecting road is full ([below](#hold_when_full-the-connecting-road-is-full)) | `bool` |
+| `hold_when_full` | `bool` | `False` | **stage 3 only, added by T56:** hold the cars that go to the other intersection while the connecting road is full ([below](#hold_when_full-the-connecting-road-is-full)) | `bool` |
 
 ## Result and log records
 All four are frozen dataclasses in `src/aim/controller.py`, matching the raw
@@ -369,6 +369,9 @@ Rules:
   empty, `snapshots.jsonl` is not created).
 
 ## Two intersections (stage 3)
+> **Stage 3 only.** Do not code this section unless your ticket is about two intersections
+> (T53 to T58).
+
 There is one controller per intersection. Each one has its own `SumoEnv`
 ([sumo_env.md](sumo_env.md#two-intersections-stage-3)), its own plan and its own logs.
 They never talk to each other: a car that leaves A is simply a new car for B. The solver,

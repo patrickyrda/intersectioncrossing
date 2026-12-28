@@ -75,6 +75,9 @@ Rules:
   (JSON).
 
 ## Two intersections (stage 3)
+> **Stage 3 only.** Do not code this section unless your ticket is about two intersections
+> (T53 to T58).
+
 There is one light at A and one at B, with the same default program as above. The network
 is built with `NetworkConfig(two_way=True, junction_type="traffic_light")`
 ([two_intersection_network.md](two_intersection_network.md)).

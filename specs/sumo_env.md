@@ -323,6 +323,9 @@ exceptions.
   steps. Safe to call both while running and after `close()`.
 
 ## Two intersections (stage 3)
+> **Stage 3 only.** Do not code this section unless your ticket is about two intersections
+> (T53 to T58).
+
 On the network of [two_intersection_network.md](two_intersection_network.md), there
 is one `SumoEnv` per intersection, and both share one simulation:
 

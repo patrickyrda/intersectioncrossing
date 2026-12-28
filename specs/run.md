@@ -128,6 +128,9 @@ same with `--method traffic_lights` runs the same 60 cars under the light and wr
 two-way roads, with other cars and the values of the other file.
 
 ## Two intersections (stage 3)
+> **Stage 3 only.** Do not code this section unless your ticket is about two intersections
+> (T53 to T58).
+
 `run_one` does not change. Two intersections have their own function, because a run gives
 two results, one per intersection.
 

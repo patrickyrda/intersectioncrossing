@@ -64,6 +64,9 @@ the highest `throughput` reached when the demand (`arrival_rate`) is increased
 step by step. Measured in `experiments.md`.
 
 ### Two intersections (stage 3)
+> **Stage 3 only.** Do not code this section unless your ticket is about two intersections
+> (T53 to T58).
+
 With two intersections, A and B, each one has its own raw logs. A car that
 crosses both has one row in each vehicle log, with the same `id`. The KPIs keep
 their names and are given at two levels:
