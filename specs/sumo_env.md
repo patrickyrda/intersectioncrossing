@@ -5,8 +5,10 @@ steps the simulation, reads approaching cars as `Vehicle` objects, applies
 hold/release/speed commands, and collects the raw per-vehicle and per-step data
 required by [kpis.md](kpis.md). Covers Stage 2 (two-way roads: 4 lanes and turns,
 `two_way=True`) and Stage 1 (one-way roads, straight only, `two_way=False`, the
-default). Builds on [model.md](model.md), [fitness.md](fitness.md),
-[kpis.md](kpis.md) and [sumo_network.md](sumo_network.md).
+default). Stage 3 (two intersections) is in
+[its own section](#two-intersections-stage-3). Builds on [model.md](model.md),
+[fitness.md](fitness.md), [kpis.md](kpis.md) and
+[sumo_network.md](sumo_network.md).
 
 All code lives in `src/aim/sumo_env.py`, which is the **only** module in
 `src/aim/` allowed to import `traci` (see `CLAUDE.md`).
@@ -27,6 +29,8 @@ In `src/aim/sumo_env.py`:
 - `ARRIVAL_STEP: float = 0.01` (s; minimum gap between the arrival estimates
   of consecutive cars of a lane, the same convention as the instance
   generator).
+- `CAR_SPACE: float = 7.5` (m of road taken by a stopped car: 5 m plus a 2.5 m
+  gap; stage 3 only).
 - `class SumoError(RuntimeError)`: raised for any SUMO/TraCI failure (crash,
   unexpected disconnect, invalid lifecycle call), so callers never import
   `traci.exceptions`.
@@ -154,7 +158,9 @@ entered `J` between 0.00 and 0.13 s after this estimate. Without the delay, at
 ## `SumoEnv`
 In `src/aim/sumo_env.py`:
 
-`SumoEnv(config: SumoEnvConfig)`
+`SumoEnv(config: SumoEnvConfig, prefix: str = "", main: SumoEnv | None = None)`
+
+`prefix` and `main` are only for [two intersections](#two-intersections-stage-3).
 
 Supports the context manager protocol (`with SumoEnv(config) as env:`), which
 calls `start()` on entry and always calls `close()` on exit without suppressing
@@ -217,9 +223,10 @@ exceptions.
        `veh_max_speed = conn.vehicle.getMaxSpeed(veh_id)`, and
        `veh_length = conn.vehicle.getLength(veh_id)`;
      - finds its `movement`. If `config.two_way`: the one for which
-       `EXIT_EDGES[(lane, movement)] == conn.vehicle.getRoute(veh_id)[-1]` (the last
-       edge of its route); if there is none, raises `SumoError` naming the car and
-       its route. Otherwise `"straight"`, without reading the route;
+       `EXIT_EDGES[(lane, movement)]` is the edge that follows `INCOMING_EDGES[lane]`
+       in its route, `conn.vehicle.getRoute(veh_id)`; if there is none, raises
+       `SumoError` naming the car and its route. Otherwise `"straight"`, without
+       reading the route;
      - computes `v_free = min(lane_max_speed[lane], veh_max_speed)` (exact because
        every car has `speedDev = 0`, see
        [sumo_network.md](sumo_network.md#vehicletypeconfig); a car's own speed
@@ -315,6 +322,91 @@ exceptions.
   Returns a copy of all `(time, lane, queue_length)` samples collected across
   steps. Safe to call both while running and after `close()`.
 
+## Two intersections (stage 3)
+On the network of [two_intersection_network.md](two_intersection_network.md), there
+is one `SumoEnv` per intersection, and both share one simulation:
+
+```python
+with SumoEnv(config, prefix="A_") as env_a, SumoEnv(config, prefix="B_", main=env_a) as env_b:
+```
+
+With the default values (`prefix=""`, `main=None`), `SumoEnv` works exactly as
+described above.
+
+### `prefix`: its own half
+The prefix is added to every name of `INCOMING_EDGES` and `EXIT_EDGES`, and to
+`JUNCTION_ID`: with `"A_"`, lane `L` is `A_L_in` and the junction is `A_J`. Lanes
+and movements keep their names, so the rest of the code does not see the prefix.
+
+- `prefix` must be `""` or one of `PREFIXES`, otherwise `ValueError` naming
+  `prefix`.
+- With a prefix, `config.two_way` must be `True`, otherwise `ValueError` naming
+  `two_way`.
+
+### `main`: one simulation for both
+`main` is the `SumoEnv` whose simulation is used. It changes three functions:
+
+| Function | `main=None` (A) | `main=env_a` (B) |
+|---|---|---|
+| `start()` | launches SUMO | uses the connection of `main`; `SumoError` if `main` is not running |
+| `step()` | moves SUMO by one step, then reads its half | only reads its half |
+| `close()` | closes SUMO | only marks itself as stopped |
+
+- **A steps first, then B**, at every step. So both read the same moment.
+- If `start()` fails for B, it raises the usual error, and A closes SUMO when the
+  `with` block ends, which is immediately.
+- `is_done()`, `sim_time`, the collisions and the teleports are those of the whole
+  simulation, so they are the same for A and B.
+
+### Cars coming from the other intersection
+One lane of each half receives them: `L` for B (from `A_L_out`) and `R` for A (from
+`B_R_out`). For this lane, `SumoEnv` also watches the edge **before** its incoming
+edge, found with `CONNECTIONS`:
+
+- **Detection:** a car is recorded as soon as it is on the edge before, so its
+  `arrival_time` counts any queue on the connecting road. The estimate uses
+  `lane_length` = the length of the edge before + the length of the incoming edge.
+  The cars of the incoming edge are read first: they are closer to the junction.
+- **Queue:** `queue_lengths` counts the halted cars of both edges.
+- **No change** for `waiting_vehicles`, `hold_vehicle` and `release_vehicle`: they only
+  use the incoming edge. So the controller sees the car once it is past `M`.
+
+A car that turned or stopped at the first intersection is still accelerating when it
+leaves it. So even alone, it shows a small wait at the second one (median 0.6 s in a
+test with light traffic).
+
+### `has_room`: is the connecting road full?
+`has_room(vehicle: Vehicle, released: list[Vehicle]) -> bool`
+
+Tells the controller if `vehicle` can be released without overfilling the connecting
+road. `released` are the cars already released that have not left this intersection yet.
+
+1. Requires `is_running` (else `SumoError`).
+2. If the exit edge of `vehicle` is not in `CONNECTIONS`, returns `True`: the car
+   does not go to the other intersection. So without a prefix, it is always `True`.
+3. Counts the cars on the two edges of the connecting road in that direction
+   (`conn.edge.getLastStepVehicleNumber`), plus the cars of `released` that have the
+   same exit edge.
+4. Returns `True` if this count is below the limit,
+   `int(length of the two lanes / CAR_SPACE)`, computed once in `start()`: 51 cars for
+   400 m, 11 for 100 m.
+
+A car that is just leaving the intersection may be counted twice for a moment. This is
+on the safe side.
+
+### Worked example
+The trips of `generate_trips(6, seed=0)` on the 400 m network, driven by SUMO's own
+rules (`disable_right_of_way=False`, no controller). `B_R1` crosses both
+intersections, and its route is `B_R_in`, `B_R_out`, `A_R_in`, `A_U_out`:
+
+| `SumoEnv` | First seen | `lane`, `movement` | `arrival_time` | `entry_time` | `exit_time` |
+|---|---|---|---|---|---|
+| B | 1.7 s, on `B_R_in` | `R`, `straight` | 15.21 s | 16.0 s | 17.9 s |
+| A | 17.5 s, on `B_R_out` | `R`, `left` | 45.49 s | 46.1 s | 48.5 s |
+
+A records 5 cars (`A_D1`, `A_U1`, `A_U2`, `A_D2`, `B_R1`) and B records 3 (`B_R1`,
+`B_R2`, `A_D2`).
+
 ## Worked example (Stage 1)
 Suppose a test network has `lane_length = 195.0` m, `max_speed = 10.0` m/s,
 `vehicle_length = 5.0` m, `crossing_time = 2.0` s and `step_length = 0.1` s:
@@ -391,6 +483,13 @@ With SUMO installed (`@pytest.mark.sumo`):
   `13.89` m/s and at least one other value, e.g. `19.44`, so that the braking delay
   is not only tested on the default network.
 
+Two intersections (`@pytest.mark.sumo`):
+- The stage-3 worked example above: the right cars, lanes and movements in A and in B,
+  and `B_R1` waits less than 1 s at each one.
+- On the 100 m network, before any car has entered: `has_room` is `True` for an `L`
+  straight car of A with 10 released cars like it, `False` with 11, and always `True`
+  for an `L` left car.
+
 ## Storage and dependencies
 - `traci` is imported lazily inside `src/aim/sumo_env.py` (never at package
   import time by optimizers). It supports both the PyPI `traci` package (to be
@@ -414,6 +513,15 @@ The Stage-1 module already exists. For Stage 2:
    - `test_config_accepts_boundary_values_unchanged`: the expected tuple ends with
      `False`.
 
+For Stage 3:
+2. One half of the two-intersection network: `prefix`, `main`, the cars coming from the
+   other intersection, `has_room`.
+   Files: `src/aim/sumo_env.py`, `tests/test_two_intersection_network.py` (all the
+   stage-3 tests go in this file, not in `tests/test_sumo_env.py`).
+   Depends on: the ticket of
+   [two_intersection_network.md](two_intersection_network.md#suggested-ticket).
+   Every existing test keeps passing unchanged.
+
 ## Not in this spec
 - Building `.net.xml`, `.rou.xml` and `.sumocfg`:
   [sumo_network.md](sumo_network.md).
@@ -427,6 +535,8 @@ The Stage-1 module already exists. For Stage 2:
   each other.
 - Passing `two_way` from `run_one` and the command line: Stage-2 update of
   [run.md](run.md).
+- Taking turns between the two controllers, and what they do when `has_room` is
+  `False`: [controller.md](controller.md).
 - Calibrating `crossing_time` and `switch_time` from SUMO runs, and whether turning
   cars need their own `crossing_time`: `calibration.md`.
 - Fixed-time / actuated traffic-light baseline: `baseline_lights.md`.

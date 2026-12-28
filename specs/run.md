@@ -4,7 +4,8 @@ One SUMO run for a given method, seed and demand, with its raw logs
 saved. It is the single way to launch our methods and the traffic-light
 baseline, from the command line now and from `experiments.md` later. Covers
 Stage 2 (two-way roads, `two_way=True`) and Stage 1 (one-way roads,
-`two_way=False`, the default). Builds on [sumo_network.md](sumo_network.md),
+`two_way=False`, the default). Stage 3 is in
+[its own section](#two-intersections-stage-3). Builds on [sumo_network.md](sumo_network.md),
 [dataset.md](dataset.md) (`generate_batch`), [sumo_env.md](sumo_env.md),
 [controller.md](controller.md), [baseline_lights.md](baseline_lights.md) and
 [calibration.md](calibration.md).
@@ -126,6 +127,70 @@ same with `--method traffic_lights` runs the same 60 cars under the light and wr
 `sumo_output/traffic_lights-r0.2-n60-ct1.75-st0.65-s3/`. Adding `--two-way` runs on
 two-way roads, with other cars and the values of the other file.
 
+## Two intersections (stage 3)
+`run_one` does not change. Two intersections have their own function, because a run gives
+two results, one per intersection.
+
+### `run_two_intersections`
+In `src/aim/runner.py`:
+
+`run_two_intersections(method: str, seed: int, arrival_rate: float, crossing_time: float, switch_time: float, n_cars: int = 60, gui: bool = False, connecting_length: float = CONNECTING_LENGTH, hold_when_full: bool = False) -> list[RunResult]`
+
+1. Validates `method`: `"fcfs"`, `"ga"` or `"hybrid"`, otherwise `ValueError` naming
+   `method`, before building anything.
+2. Builds the scenario in `sumo/runs/<run_id>/`
+   ([two_intersection_network.md](two_intersection_network.md)):
+   `build_two_intersection_network(dir, connecting_length=connecting_length)`,
+   `write_trips(generate_trips(n_cars, seed, arrival_rate), dir / "crossing.rou.xml")`,
+   `write_sumocfg(net, rou, dir / "crossing.sumocfg")`.
+3. Opens the two environments with the same `SumoEnvConfig` (`two_way=True`):
+   `with SumoEnv(env_config, "A_") as env_a, SumoEnv(env_config, "B_", main=env_a) as env_b:`
+4. Runs `run_controllers`, A first, with the same `ControllerConfig` for both except
+   `run_id`: `f"{run_id}-A"` and `f"{run_id}-B"`. It passes `method`, `switch_time`,
+   `seed`, `arrival_rate`, `hold_when_full` and `two_way=True`.
+5. Saves both results with `save_run_logs` and returns them: `[A, B]`.
+
+So each intersection has its own folder, `sumo_output/<run_id>-A/` and
+`sumo_output/<run_id>-B/`, with the usual files. The `run_id` column says which
+intersection a row comes from. The KPIs of the two together are computed from both
+folders ([kpis.md](kpis.md#two-intersections-stage-3)).
+
+The same `(n_cars, seed, arrival_rate)` always gives the same cars, whatever the method,
+`connecting_length` or `hold_when_full`, so these runs are paired.
+
+### `run_id` of the two intersections
+`f"two_intersections-c{connecting_length:g}-"`, then `"hold-"` if `hold_when_full` is
+`True`, then the usual `run_id` without `"two_way-"`:
+
+| Run | `run_id` |
+|---|---|
+| FCFS, 400 m, rate 0.2, 20 cars, `crossing_time` 2.2, `switch_time` 1.8, seed 0 | `two_intersections-c400-fcfs-r0.2-n20-ct2.2-st1.8-s0` |
+| the same on 100 m, holding cars when the road is full | `two_intersections-c100-hold-fcfs-r0.2-n20-ct2.2-st1.8-s0` |
+
+### Command line
+Three new options of `scripts/run_sumo.py`:
+- `--two-intersections`: calls `run_two_intersections` instead of `run_one`. The roads are
+  always two-way, so `--two-way` is not needed, and the values come from
+  `CALIBRATION_TWO_WAY_PATH`;
+- `--connecting-length` (default `400`, in m);
+- `--hold-when-full`.
+
+The last two need `--two-intersections`. `--record-snapshots` and `--model-path` do not
+work with it. In both cases, the script stops with a clear message (`parser.error`).
+
+The summary is the same, with the length of the connecting road and the two log folders:
+```
+run_id:        two_intersections-c400-fcfs-r0.2-n20-ct2.2-st1.8-s0
+method:        fcfs   seed: 0   arrival_rate: 0.2   cars: 20   two intersections: 400 m
+values:        crossing_time 2.2, switch_time 1.8 (results/calibration_two_way.json)
+duration:      80.0 s simulated, 800 steps
+collisions:    0   teleports: 0
+scenario:      sumo/runs/two_intersections-c400-fcfs-r0.2-n20-ct2.2-st1.8-s0/
+logs:          sumo_output/two_intersections-c400-fcfs-r0.2-n20-ct2.2-st1.8-s0-A/ and -B/
+```
+
+Example: `python scripts/run_sumo.py --method hybrid --two-intersections --connecting-length 100 --hold-when-full --gui`
+
 ## Tests (`@pytest.mark.sumo`)
 - For each of the four methods, with `two_way=False` and `two_way=True`, `run_one`
   with 20 cars (placeholder values) ends with `collisions == 0` and `teleports == 0`, writes the four log files,
@@ -151,6 +216,13 @@ two-way roads, with other cars and the values of the other file.
   `models/v1/weights.pt`), `--model-path` forwards `model_path`, and importing
   `aim.runner` never imports `torch` (no SUMO or PyTorch needed).
 
+Two intersections:
+- `run_two_intersections("fcfs", seed=0, arrival_rate=0.2, crossing_time=2.2, switch_time=1.8, n_cars=20)`
+  returns two results with 12 and 13 cars, `collisions == 0` and `teleports == 0`, and
+  writes the four log files in each of the two folders.
+- With `run_two_intersections` replaced by a fake, the command line passes the two new
+  options, and `--hold-when-full` without `--two-intersections` stops (no SUMO needed).
+
 ## Suggested ticket
 `run_one` and the command line already exist for one-way roads. For Stage 2:
 1. `two_way` in `run_one`, `--two-way`, the new `run_id` and the constant
@@ -165,6 +237,18 @@ two-way roads, with other cars and the values of the other file.
    `tests/adversarial/test_runner_adv.py` hardcodes (e.g. `"fcfs-r0.2-s5"`): the
    team adapts it by hand when the ticket starts, not the implementer.
 
+For Stage 3:
+2. `run_two_intersections` and its command-line options.
+   Files: `src/aim/runner.py`, `scripts/run_sumo.py`,
+   `tests/test_two_intersection_network.py` (all the stage-3 tests go in this file, not in
+   `tests/test_runner.py`).
+   Depends on: the stage-3 tickets of
+   [two_intersection_network.md](two_intersection_network.md#suggested-ticket),
+   [sumo_env.md](sumo_env.md#suggested-tickets) and
+   [controller.md](controller.md#suggested-tickets), and the `two_way` field of
+   `ControllerConfig` (snapshot recording ticket).
+   Every existing test keeps passing unchanged.
+
 ## Not in this spec
 - Many runs over seeds and demands, statistics and plots: `experiments.md`
   (it calls `run_one` in a loop).
@@ -173,7 +257,8 @@ two-way roads, with other cars and the values of the other file.
   it. The weights would then also go into the `run_id`.
 - Measuring the two-way values and writing `results/calibration_two_way.json`:
   Stage-2 update of [calibration.md](calibration.md).
-- Two intersections: later updates.
+- Two intersections with `"seq2seq"`, with snapshot recording or with traffic lights:
+  later updates.
 - Batch snapshot collection and offline labelling for Seq2Seq:
   [snapshot_dataset.md](snapshot_dataset.md).
 - Seq2Seq training and checkpoint format: [seq2seq.md](seq2seq.md); offline and

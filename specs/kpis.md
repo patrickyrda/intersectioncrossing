@@ -63,6 +63,32 @@ down.
 the highest `throughput` reached when the demand (`arrival_rate`) is increased
 step by step. Measured in `experiments.md`.
 
+### Two intersections (stage 3)
+With two intersections, A and B, each one has its own raw logs. A car that
+crosses both has one row in each vehicle log, with the same `id`. The KPIs keep
+their names and are given at two levels:
+
+- **per intersection:** the definitions above, on the logs of A or of B alone;
+- **for the network:** the definitions below, on both sets of logs.
+
+| KPI | For the network |
+|---|---|
+| `clearing_time` | the later of the two `clearing_time`: when the last car has left the last intersection it crosses. Never their sum. |
+| `waiting_time`, `passing_time` | per car: the sum of its values at the intersections it crosses |
+| `average_`, `std_`, `min_`, `max_` of these two | statistics of the per-car sums: one value per car, not one per row |
+| `throughput` | in total: a car counts once, when it leaves the last intersection it crosses |
+| `average_queue_length`, `max_queue_length` | per lane of each intersection only: no network value |
+| `collisions`, `teleports` | SUMO counts them for the whole simulation: the logs of A and B hold the same number, do not add them |
+
+`arrival_time` at the second intersection is a new free-flow estimate, made when
+the car leaves the first one. So a wait at the first intersection is not counted
+twice, and a queue anywhere on the connecting road is counted.
+
+**Example:** `A_L1` waits 3 s at A, then 2 s at B. `B_U1` only crosses B and
+waits 4 s. The network's `average_waiting_time` is `(5 + 4) / 2 = 4.5` s, not the
+mean of the three rows (3 s). If A is empty at 157.4 s and B at 136.5 s, the
+network's `clearing_time` is 157.4 s.
+
 ## Comparison KPIs
 | Name | Unit | Definition | Where it is |
 |---|---|---|---|
@@ -125,5 +151,6 @@ collide in the intersection.
 - Which runs, seeds, rates and statistical tests (t-test, ANOVA), and the search
   for the maximum throughput: `experiments.md`.
 - How SUMO measures and writes the logs: `sumo_env.md`, `controller.md`.
+- The two-intersection scenario: `two_intersection_network.md`.
 - Seq2Seq metrics (invalid codes, inference time):
   [seq2seq_eval.md](seq2seq_eval.md).

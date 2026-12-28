@@ -4,7 +4,8 @@ Runs FCFS, the GA, the hybrid (brute force on small snapshots, GA otherwise)
 or Seq2Seq on live snapshots from `SumoEnv`, enforces the
 chosen passing order with zero collisions, and writes the raw KPI logs required
 by [kpis.md](kpis.md) to `sumo_output/`. Covers Stage 2 (two-way roads, where
-compatible cars cross together) and Stage 1 (one-way roads). The controller needs
+compatible cars cross together) and Stage 1 (one-way roads). Stage 3 (one controller
+per intersection) is in [its own section](#two-intersections-stage-3). The controller needs
 no `two_way` setting: each car carries its lane and movement, which is enough to
 know who conflicts. Builds on [model.md](model.md), [encoding.md](encoding.md),
 [compatibility.md](compatibility.md), [fitness.md](fitness.md), [ga.md](ga.md),
@@ -63,6 +64,7 @@ naming the field (in `__post_init__`):
 | `two_way` | `bool \| None` | `None` | network-mode metadata copied into `RunResult` and `run.json` (never alters controller logic) | `None` or `bool` |
 | `seq2seq_predictor` | `Seq2SeqPredictorFn \| None` | `None` | callable `(ready, switch_time) -> code` used when `method == "seq2seq"`; never serialized into `RunResult` or `run.json` ([seq2seq.md](seq2seq.md)) | required callable when `method == "seq2seq"`, else `None` or callable |
 | `seq2seq_model_id` | `str \| None` | `None` | checkpoint identifier metadata copied into `RunResult` and `run.json` | `None`, or non-empty `str` with no `/` or `\` |
+| `hold_when_full` | `bool` | `False` | stage 3: hold the cars that go to the other intersection while the connecting road is full ([below](#hold_when_full-the-connecting-road-is-full)) | `bool` |
 
 ## Result and log records
 All four are frozen dataclasses in `src/aim/controller.py`, matching the raw
@@ -366,6 +368,77 @@ Rules:
   `"snapshots": ...` if and only if `result.snapshot_log` is non-empty (when
   empty, `snapshots.jsonl` is not created).
 
+## Two intersections (stage 3)
+There is one controller per intersection. Each one has its own `SumoEnv`
+([sumo_env.md](sumo_env.md#two-intersections-stage-3)), its own plan and its own logs.
+They never talk to each other: a car that leaves A is simply a new car for B. The solver,
+the ready times and the logs do not change.
+
+### `run_controllers`: taking turns
+`run_controllers(runs: list[tuple[SumoEnv, ControllerConfig | None]]) -> list[RunResult]`
+
+The loop of `run_controller` runs until the end, so B would never get its turn. The loop
+must be able to pause:
+
+1. The whole body of `run_controller` moves to a generator,
+   `control_steps(env: SumoEnv, config: ControllerConfig | None = None) -> Generator[None, None, RunResult]`.
+   Only one line is added: a `yield` at the start of each iteration, just before step 1.
+   There, the loop pauses until its next turn.
+2. `run_controllers` creates one `control_steps` per pair, then calls `next()` on each of
+   them in turn, in the order of the list, until all are finished. A finished loop is not
+   called again. It returns their results in the same order.
+3. `run_controller(env, config)` becomes `run_controllers([(env, config)])[0]` and gives
+   exactly the same results as before.
+
+One turn is one whole iteration (steps 1 to 7). A must be **first** in the list, because
+its `SumoEnv` is the one that moves the simulation:
+
+| Turn | What happens | Simulation time |
+|---|---|---|
+| A | `step()` moves SUMO, then A decides | 10.1 s |
+| B | `step()` only reads, then B decides | 10.1 s |
+| A | `step()` moves SUMO, then A decides | 10.2 s |
+
+Both stop when the whole network is empty, after the same number of steps.
+
+### `hold_when_full`: the connecting road is full
+**Why:** a released car does not enter the intersection if there is no room after it. It
+waits at the line, but it is committed, so no conflicting car can go. If the same happens
+at the other intersection, both are stuck. Measured with FCFS, 120 cars, rate 0.6 and a
+100 m connecting road (runs stopped after 400 s):
+
+| Seed | `hold_when_full=False` | `hold_when_full=True` |
+|---|---|---|
+| 1 | stuck, 107 crossings of 157 | 157 of 157, last exit at 208 s |
+| 2 | stuck, 93 of 159 | 159 of 159, at 208 s |
+| 3 | stuck, 69 of 161 | 161 of 161, at 254 s |
+
+**The rule:** with `hold_when_full=True`, step 7 also keeps a list `no_room = []`. For each
+`v` of `plan_order`, before the four usual conditions:
+
+- if `v` respects the lead time and `env.has_room(v, committed_order)` is `False`, `v` goes
+  into `no_room`;
+- if a car of `no_room` is in the same lane as `v`, `v` also goes into `no_room`: it is
+  behind a car that cannot move.
+
+The cars of `no_room` stay held, but they do **not** go into `waiting_ahead`: they do not
+hold the other lanes. At the end, `plan_order` is every car that was not released, in the
+order of the plan. The cars of `no_room` are checked again at the next step, so they leave
+as soon as there is room.
+
+With `hold_when_full=False`, `env.has_room` is never called and step 7 does not change.
+
+**Example** at A: every car respects its lead time and none is committed yet. `A_D1` and
+`A_L1` want to go to B.
+
+| Plan | Movement | Road with room | Road full |
+|---|---|---|---|
+| `A_D1` | `D` right | released | held: no room |
+| `A_D2` | `D` left | released, behind `A_D1` | held: behind `A_D1` |
+| `A_U1` | `U` straight | held: conflicts with `A_D2` | **released** |
+| `A_L1` | `L` straight | held: conflicts with the three cars above | held: no room |
+| `B_R1` | `R` right | released | **released** |
+
 ## Worked example (Stage 1)
 Three cars (`crossing_time = 2.0` s) spawn early on a 200 m network with
 `ControllerConfig(method="ga", switch_time=1.0, release_lead_time=3.0, switch_clearance_s=0.0)`:
@@ -491,6 +564,13 @@ With SUMO installed (`@pytest.mark.sumo`):
   `SPEED_MODE_V2I`, SUMO still brakes for cars that are already inside `J`, so a run
   can report 0 collisions even if the controller's conflict check is broken.
 
+Two intersections:
+- With a fake environment, the two columns of the `hold_when_full` example.
+- With SUMO (`@pytest.mark.sumo`), `run_controllers` on `generate_trips(40, seed=0, arrival_rate=0.3)`,
+  a 100 m connecting road, `"fcfs"` and `hold_when_full=True`: the 53 crossings are all
+  finished, both results have the same `steps_run`, 0 collisions, 0 teleports, and at every
+  step no two cars from different lanes conflict inside the same intersection.
+
 ## Storage and dependencies
 - Standard library only (`csv`, `dataclasses`, `json`, `math`, `pathlib`,
   `time`) plus existing `aim` modules (`model`, `encoding`, `compatibility`,
@@ -519,7 +599,26 @@ The Stage-1 module already exists. For Stage 2, in this order:
    [sumo_env.md](sumo_env.md).
    Every existing `run_controller` test keeps passing unchanged.
 
+For Stage 3, in this order. The new tests of both tickets go in
+`tests/test_two_intersection_network.py`, not in `tests/test_controller.py`:
+3. Taking turns: `control_steps` and `run_controllers`.
+   Files: `src/aim/controller.py`, `tests/test_two_intersection_network.py`.
+   Depends on: the stage-3 tickets of
+   [two_intersection_network.md](two_intersection_network.md#suggested-ticket) and
+   [sumo_env.md](sumo_env.md#suggested-tickets).
+   Every existing test keeps passing unchanged.
+4. Holding cars when the connecting road is full: `hold_when_full`.
+   Files: `src/aim/controller.py`, `tests/test_two_intersection_network.py`,
+   `tests/test_controller.py`.
+   Depends on: ticket 3.
+   Every existing test keeps passing unchanged, except one assert:
+   `test_constants_and_frozen_dataclasses_match_spec`, where the fields of
+   `ControllerConfig` end with `hold_when_full`.
+
 ## Not in this spec
+- One plan for both intersections together, or a plan that knows the connecting road is
+  full: possible later improvements.
+- The `run_id` and the log folders of the two intersections: [run.md](run.md).
 - Measuring calibrated `crossing_time` and `switch_time` from SUMO runs:
   `calibration.md`.
 - Fixed-time / actuated traffic-light baseline (`method = "traffic_lights"`):
