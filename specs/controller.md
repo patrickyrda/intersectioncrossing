@@ -130,6 +130,8 @@ log schema of [kpis.md](kpis.md#raw-data-sumo-must-log) and
 | `two_way` | `bool \| None` | network-mode metadata from `ControllerConfig` (default `None`) |
 | `snapshot_log` | `list[SnapshotRecord]` | one record per replan when `record_snapshots=True`, else `[]` (default empty list via `field(default_factory=list)`) |
 | `seq2seq_model_id` | `str \| None` | Seq2Seq checkpoint identifier metadata from `ControllerConfig` (default `None`; only this string is serialized in `run.json`, never the callable `seq2seq_predictor`) |
+| `connecting_length` | `float \| None` | length (m) of the connecting road, set by `run_two_intersections`; `None` with one intersection (default `None`) |
+| `hold_when_full` | `bool` | from `ControllerConfig` (default `False`; always `False` with traffic lights) |
 
 ## Ready times
 In `src/aim/controller.py`:
@@ -356,7 +358,7 @@ using only the Python standard library (`csv`, `json`):
 | `"vehicles"` | `<run_dir>/vehicles.csv` | `run_id,id,lane,movement,arrival_time,crossing_time,planned_entry_time,entry_time,exit_time` |
 | `"queues"` | `<run_dir>/queues.csv` | `run_id,time,lane,queue_length` |
 | `"decisions"` | `<run_dir>/decisions.csv` | `run_id,time,n_cars,solver,code,decision_time_s` |
-| `"run"` | `<run_dir>/run.json` | JSON object with `run_id`, `method`, `seed`, `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, `objective`, `switch_time`, `crossing_time`, `ga_config`, `seq2seq_model_id` (only `seq2seq_model_id` is serialized, never `seq2seq_predictor`) |
+| `"run"` | `<run_dir>/run.json` | JSON object with `run_id`, `method`, `seed`, `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`, `teleports`, `objective`, `switch_time`, `crossing_time`, `ga_config`, `seq2seq_model_id` (only `seq2seq_model_id` is serialized, never `seq2seq_predictor`), `connecting_length`, `hold_when_full` |
 | `"snapshots"` *(optional)* | `<run_dir>/snapshots.jsonl` | written **only** when `result.snapshot_log` is non-empty: one JSON object per `SnapshotRecord` ([snapshot_dataset.md](snapshot_dataset.md#1-raw-snapshots-recorded-during-sumo-runs)) |
 
 Rules:

@@ -2,6 +2,7 @@
 
 import importlib.util
 import itertools
+import json
 import subprocess
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -105,10 +106,13 @@ def test_sumo_runs_two_intersections(tmp_path: Path, connecting_length: float) -
 # --- SumoEnv on one half of the network (specs/sumo_env.md#two-intersections-stage-3) ---
 
 
-def _env_config(out_dir: Path, connecting_length: float) -> SumoEnvConfig:
-    """Build the scenario of the worked example, driven by SUMO's own rules."""
+def _env_config(
+    out_dir: Path, connecting_length: float, trips: list[Trip] | None = None
+) -> SumoEnvConfig:
+    """Build ``trips`` (default: the worked example), driven by SUMO's own rules."""
     net_path = build_two_intersection_network(out_dir, connecting_length=connecting_length)
-    rou_path = write_trips(generate_trips(6, seed=0), out_dir / "crossing.rou.xml")
+    trips = generate_trips(6, seed=0) if trips is None else trips
+    rou_path = write_trips(trips, out_dir / "crossing.rou.xml")
     cfg_path = write_sumocfg(net_path, rou_path, out_dir / "crossing.sumocfg")
     return SumoEnvConfig(sumocfg=cfg_path, disable_right_of_way=False, two_way=True)
 
@@ -144,6 +148,35 @@ def test_has_room_until_the_connecting_road_is_full(tmp_path: Path) -> None:
         assert env.has_room(to_b, [to_b] * 11) is False
         assert env.has_room(left, [to_b] * 11) is True
         assert env.has_room(left, [left] * 11) is True
+
+
+@pytest.mark.sumo
+@pytest.mark.skipif(not _sumo_available(), reason="SUMO (sumo and netconvert) is not installed")
+@pytest.mark.parametrize(
+    ("prefix", "route"),
+    [
+        ("A_", ("A_L_in", "A_L_out", "B_L_in", "B_L_out")),
+        ("B_", ("B_R_in", "B_R_out", "A_R_in", "A_R_out")),
+    ],
+)
+def test_has_room_counts_a_car_on_the_middle_point(
+    tmp_path: Path, prefix: str, route: tuple[str, ...]
+) -> None:
+    """A car takes one of the 11 places of the 100 m road until its end, also exactly on ``M``."""
+    config = _env_config(tmp_path, connecting_length=100.0, trips=[Trip("C1", 0.0, route)])
+    car = Vehicle("next", route[0][2], "straight", 99.0, 2.0)
+    has_room: dict[str, set[bool]] = {}  # where C1 is -> the answers with 10 released cars
+    with SumoEnv(config, prefix=prefix) as env:
+        while route[2] not in has_room and env.sim_time < 200.0:
+            env.step()
+            road = env._conn.vehicle.getRoadID("C1")
+            has_room.setdefault(road.partition("_")[0] if road[0] == ":" else road, set()).add(
+                env.has_room(car, [car] * 10)
+            )
+            if road == route[1]:
+                env._conn.vehicle.setSpeed("C1", 0.5)  # slow enough to stop a step on M
+    assert has_room[route[0]] == {True}
+    assert has_room[route[1]] == has_room[":M"] == has_room[route[2]] == {False}
 
 
 @pytest.mark.parametrize(
@@ -308,6 +341,7 @@ def test_sumo_short_connecting_road_with_hold_when_full(tmp_path: Path) -> None:
     assert len(log) == 53
     assert all(row.exit_time is not None for row in log)
     assert results[0].steps_run == results[1].steps_run
+    assert [result.hold_when_full for result in results] == [True, True]
     assert [(result.collisions, result.teleports) for result in results] == [(0, 0), (0, 0)]
 
 
@@ -339,6 +373,9 @@ def test_sumo_run_two_intersections(monkeypatch: pytest.MonkeyPatch, tmp_path: P
         for name in ("A", "B")
         for file in ("vehicles.csv", "queues.csv", "decisions.csv", "run.json")
     }
+    for name in ("A", "B"):
+        run = json.loads(Path(f"sumo_output/{run_id}-{name}/run.json").read_text("utf-8"))
+        assert (run["connecting_length"], run["hold_when_full"]) == (400.0, False)
 
 
 def test_command_line_two_intersections(monkeypatch: pytest.MonkeyPatch) -> None:

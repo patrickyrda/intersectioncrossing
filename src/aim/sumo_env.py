@@ -450,6 +450,8 @@ class SumoEnv:
         self._turn_speeds: dict[tuple[str, str], float] = {}
         # (lane, edge, distance from the start of the edge to the junction), front to back.
         self._watched_edges: list[tuple[str, str, float]] = []
+        # The three lanes towards the other intersection: exit lane, lane inside M, next lane.
+        self._connection_lanes: list[str] = []
         self._max_cars_on_connection = 0
         self._vehicles: dict[str, _TrackedVehicle] = {}
         self._last_arrival: dict[str, float] = {}
@@ -506,6 +508,7 @@ class SumoEnv:
         lane_max_speeds: dict[str, float] = {}
         turn_speeds: dict[tuple[str, str], float] = {}
         watched_edges: list[tuple[str, str, float]] = []
+        connection_lanes: list[str] = []
         max_cars_on_connection = 0
         try:
             if self._main is None:
@@ -525,6 +528,8 @@ class SumoEnv:
                     length += float(conn.lane.getLength(_lane_id(next_edge)))
                     if exit_edge.startswith(self._prefix):
                         max_cars_on_connection = int(length / CAR_SPACE)
+                        lane_in_m = conn.lane.getLinks(_lane_id(exit_edge))[0][4]
+                        connection_lanes = [_lane_id(exit_edge), lane_in_m, _lane_id(next_edge)]
                     else:
                         lane = next_edge[2]  # e.g. "R" in "A_R_in"
                         watched_edges.append((lane, exit_edge, length))
@@ -556,6 +561,7 @@ class SumoEnv:
         self._lane_max_speeds = lane_max_speeds
         self._turn_speeds = turn_speeds
         self._watched_edges = watched_edges
+        self._connection_lanes = connection_lanes
         self._max_cars_on_connection = max_cars_on_connection
         self._vehicles = {}
         self._last_arrival = {}
@@ -823,8 +829,8 @@ class SumoEnv:
             return True
         n_cars = sum(self._exit_edges[(car.lane, car.movement)] == exit_edge for car in released)
         with self._traci_errors("counting the cars of the connecting road"):
-            for edge in (exit_edge, CONNECTIONS[exit_edge]):
-                n_cars += int(conn.edge.getLastStepVehicleNumber(edge))
+            for lane_id in self._connection_lanes:
+                n_cars += int(conn.lane.getLastStepVehicleNumber(lane_id))
         return n_cars < self._max_cars_on_connection
 
     # --- Controlling vehicles ------------------------------------------------------

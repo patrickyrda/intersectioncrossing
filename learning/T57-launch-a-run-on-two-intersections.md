@@ -145,6 +145,7 @@ run_id: two_intersections-c100-hold-fcfs-r0.2-n20-ct2.2-st1.8-s0
 
 - **Cars:** 12 + 13 − 5 = 20. The 5 cars in both logs cross both intersections, so they are counted once in each.
 - **Same run on the command line:** `python scripts/run_sumo.py --method fcfs --two-intersections --n-cars 20` runs the same method, seed and rate (the defaults are `0` and `0.2`). Its times come from `results/calibration_two_way.json`, which gives 2.2 s and 1.8 s in `specs/run.md`.
+- **Settings in the logs:** each `run.json` also holds `connecting_length` and `hold_when_full`, so an analysis does not have to read them from the folder name.
 - **Collisions and teleports** are those of the whole simulation, so do not add the two intersections' numbers.
 
 ### Why it works (for the oral)

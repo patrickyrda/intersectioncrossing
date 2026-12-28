@@ -186,4 +186,4 @@ L left     11 released L straight cars -> True
 
 - **One shared simulation:** both halves must read the same moment, so `env_a` steps first (it moves SUMO) and `env_b` then only reads.
 - **`env_b` also watches `A_L_out`, the edge before `M`:** a car gets its free-flow `arrival_time` as soon as it is there, so time lost in a queue on the connecting road counts as waiting.
-- **`has_room` also counts the released cars with the same exit:** they are on their way there, although they are not on the connecting road yet.
+- **`has_room` also counts the released cars with the same exit:** they are on their way there, although they are not on the connecting road yet. It also counts a car that is exactly on `M`, on the very short lane between the two halves of the road.

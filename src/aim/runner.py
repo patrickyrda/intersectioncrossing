@@ -6,6 +6,7 @@ calibration file: the caller passes ``crossing_time`` and ``switch_time``.
 ``run_two_intersections`` does the same for two adjacent intersections (stage 3).
 """
 
+from dataclasses import replace
 from pathlib import Path
 
 from aim.controller import (
@@ -239,6 +240,8 @@ def run_two_intersections(
             ]
             results = run_controllers([(env_a, config_a), (env_b, config_b)])
 
+    # Only this function knows the length: the controllers and the lights do not use it.
+    results = [replace(result, connecting_length=connecting_length) for result in results]
     for result in results:
         save_run_logs(result, LOGS_DIR)
     return results

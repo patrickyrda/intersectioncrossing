@@ -1,8 +1,8 @@
 """Adversarial tests for two intersections (specs/sumo_env.md#two-intersections-stage-3)."""
 
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -152,7 +152,8 @@ def test_every_setting_reaches_the_two_intersections(
 
     The author's tests run FCFS on 400 m without holding cars, which are the default values,
     and replace the whole run by a fake for the other options: they still pass if both
-    controllers never get the method or ``hold_when_full``, or if the road is always 400 m.
+    controllers never get the method or ``hold_when_full``, or if the road, or the length saved
+    in the results, is always 400 m.
     """
     monkeypatch.chdir(tmp_path)
     opened: list[SumoEnv] = []
@@ -171,10 +172,17 @@ def test_every_setting_reaches_the_two_intersections(
 
         close = start
 
-    def fake_run(runs: list[tuple[SumoEnv, ControllerConfig]]) -> list[SimpleNamespace]:
+    @dataclass(frozen=True)
+    class Result:
+        """The fields of ``RunResult`` that ``run_two_intersections`` uses."""
+
+        run_id: str
+        connecting_length: float | None = None
+
+    def fake_run(runs: list[tuple[SumoEnv, ControllerConfig]]) -> list[Result]:
         """Note the settings of both controllers and return one result for each."""
         launched.extend(runs)
-        return [SimpleNamespace(run_id=config.run_id) for _, config in runs]
+        return [Result(config.run_id) for _, config in runs]
 
     monkeypatch.setattr(two_intersection_network, "compile_network", lambda *paths: paths[-1])
     monkeypatch.setattr(runner, "SumoEnv", IdleEnv)
@@ -211,7 +219,7 @@ def test_every_setting_reaches_the_two_intersections(
         )
         for name in ("A", "B")
     ]
-    assert saved == results
+    assert saved == results == [Result(f"{run_id}-{name}", 150.5) for name in ("A", "B")]
     nodes = {
         node.attrib["id"]: node for node in ET.parse(scenario / "crossing.nod.xml").iter("node")
     }

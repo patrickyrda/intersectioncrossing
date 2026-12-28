@@ -217,6 +217,8 @@ class RunResult:
     decision_log: list[DecisionRecord]
     two_way: bool | None = None
     snapshot_log: list[SnapshotRecord] = field(default_factory=list)
+    connecting_length: float | None = None
+    hold_when_full: bool = False
 
 
 def ready_vehicles(
@@ -557,6 +559,7 @@ def control_steps(
         decision_log=decision_log,
         two_way=cfg.two_way,
         snapshot_log=snapshot_log,
+        hold_when_full=cfg.hold_when_full,
     )
 
 
@@ -621,9 +624,9 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
     """Write the raw KPI log files of ``result`` into ``<out_dir>/<result.run_id>``.
 
     Writes ``vehicles.csv``, ``queues.csv``, ``decisions.csv`` and ``run.json`` (including
-    ``two_way``). When ``result.snapshot_log`` is non-empty, also writes
-    ``snapshots.jsonl``. Overwrites existing files so re-running the same ``run_id`` never
-    appends duplicate rows. Uses only the Python standard library.
+    ``two_way``, ``connecting_length`` and ``hold_when_full``). When ``result.snapshot_log``
+    is non-empty, also writes ``snapshots.jsonl``. Overwrites existing files so re-running
+    the same ``run_id`` never appends duplicate rows. Uses only the Python standard library.
 
     Args:
         result: Completed ``RunResult`` from ``run_controller``.
@@ -706,6 +709,8 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
         "switch_time": result.switch_time,
         "crossing_time": result.crossing_time,
         "ga_config": result.ga_config,
+        "connecting_length": result.connecting_length,
+        "hold_when_full": result.hold_when_full,
     }
     run_path.write_text(json.dumps(run_payload, indent=2) + "\n", encoding="utf-8")
 

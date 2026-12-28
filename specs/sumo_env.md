@@ -387,11 +387,14 @@ road. `released` are the cars already released that have not left this intersect
 1. Requires `is_running` (else `SumoError`).
 2. If the exit edge of `vehicle` is not in `CONNECTIONS`, returns `True`: the car
    does not go to the other intersection. So without a prefix, it is always `True`.
-3. Counts the cars on the two edges of the connecting road in that direction
-   (`conn.edge.getLastStepVehicleNumber`), plus the cars of `released` that have the
-   same exit edge.
+3. Counts the cars on the connecting road in that direction
+   (`conn.lane.getLastStepVehicleNumber`), plus the cars of `released` that have the same
+   exit edge. The road has three lanes: the one of the exit edge, the very short one inside
+   `M`, and the one of the next edge. `start()` finds the lane inside `M` with
+   `conn.lane.getLinks`, as it does for the turns. Without it, a car exactly on `M` is
+   missed and one car too many is released.
 4. Returns `True` if this count is below the limit,
-   `int(length of the two lanes / CAR_SPACE)`, computed once in `start()`: 51 cars for
+   `int(length of the two edges / CAR_SPACE)`, computed once in `start()`: 51 cars for
    400 m, 11 for 100 m.
 
 A car that is just leaving the intersection may be counted twice for a moment. This is
