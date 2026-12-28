@@ -3,15 +3,29 @@
 See ``specs/run.md#run_one``. ``run_one`` is the single way to launch our methods
 (``"fcfs"``, ``"ga"``, ``"hybrid"``) and the traffic-light baseline. It never reads a
 calibration file: the caller passes ``crossing_time`` and ``switch_time``.
+``run_two_intersections`` does the same for two adjacent intersections (stage 3).
 """
 
+from dataclasses import replace
 from pathlib import Path
 
-from aim.controller import ControllerConfig, RunResult, run_controller, save_run_logs
+from aim.controller import (
+    ControllerConfig,
+    RunResult,
+    run_controller,
+    run_controllers,
+    save_run_logs,
+)
 from aim.generator import generate_batch
 from aim.sumo_env import SumoEnv, SumoEnvConfig
 from aim.sumo_network import NetworkConfig, build_network, write_routes, write_sumocfg
-from aim.trafficlight_baseline import run_baseline
+from aim.trafficlight_baseline import run_baseline, run_baselines
+from aim.two_intersection_network import (
+    CONNECTING_LENGTH,
+    build_two_intersection_network,
+    generate_trips,
+    write_trips,
+)
 
 __all__ = [
     "CONTROLLER_METHODS",
@@ -20,6 +34,7 @@ __all__ = [
     "SCENARIO_ROOT",
     "make_run_id",
     "run_one",
+    "run_two_intersections",
 ]
 
 CONTROLLER_METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid")
@@ -139,3 +154,94 @@ def run_one(
 
     save_run_logs(result, LOGS_DIR)
     return result
+
+
+def run_two_intersections(
+    method: str,
+    seed: int,
+    arrival_rate: float,
+    crossing_time: float,
+    switch_time: float,
+    n_cars: int = 60,
+    gui: bool = False,
+    connecting_length: float = CONNECTING_LENGTH,
+    hold_when_full: bool = False,
+) -> list[RunResult]:
+    """Run one method on two adjacent intersections, A and B, and save the logs of each.
+
+    Args:
+        method: ``"fcfs"``, ``"ga"``, ``"hybrid"`` or ``"traffic_lights"``.
+        seed: Seed of the cars, of SUMO and of both controllers.
+        arrival_rate: Mean arrival rate in cars/s per entry road.
+        crossing_time: Crossing time (s) given to both ``SumoEnv``.
+        switch_time: Switching time (s) between conflicting movements (our methods only).
+        n_cars: Number of cars that enter the network.
+        gui: Open ``sumo-gui`` instead of ``sumo``.
+        connecting_length: Distance (m) between the centres of the two intersections.
+        hold_when_full: Hold the cars that have no room on the connecting road (our methods
+            only).
+
+    Returns:
+        The results of A and of B, with the run identifiers ``<run_id>-A`` and ``<run_id>-B``.
+
+    Raises:
+        ValueError: If ``method`` is not one of ``RUN_METHODS``, or ``hold_when_full=True``
+            with ``method="traffic_lights"`` (both checked before anything is built or
+            started).
+    """
+    if method not in RUN_METHODS:
+        raise ValueError(f"method must be one of {RUN_METHODS}, got {method!r}")
+    if hold_when_full and method == "traffic_lights":
+        raise ValueError("hold_when_full cannot be True when method is 'traffic_lights'")
+
+    is_lights = method == "traffic_lights"
+    hold = "hold-" if hold_when_full else ""
+    usual_id = make_run_id(
+        method, seed, arrival_rate, crossing_time, switch_time, n_cars, two_way=False
+    )
+    run_id = f"two_intersections-c{connecting_length:g}-{hold}{usual_id}"
+    scenario_dir = SCENARIO_ROOT / run_id
+
+    junction_type = "traffic_light" if is_lights else "priority"
+    net_path = build_two_intersection_network(
+        scenario_dir,
+        NetworkConfig(junction_type=junction_type, two_way=True),
+        connecting_length=connecting_length,
+    )
+    rou_path = write_trips(
+        generate_trips(n_cars, seed, arrival_rate), scenario_dir / "crossing.rou.xml"
+    )
+    cfg_path = write_sumocfg(net_path, rou_path, scenario_dir / "crossing.sumocfg")
+
+    env_config = SumoEnvConfig(
+        sumocfg=cfg_path,
+        gui=gui,
+        crossing_time=crossing_time,
+        disable_right_of_way=not is_lights,
+        seed=seed,
+        two_way=True,
+    )
+    run_ids = [f"{run_id}-A", f"{run_id}-B"]
+    with SumoEnv(env_config, "A_") as env_a, SumoEnv(env_config, "B_", main=env_a) as env_b:
+        if is_lights:
+            results = run_baselines([env_a, env_b], run_ids, seed, arrival_rate)
+        else:
+            config_a, config_b = [
+                ControllerConfig(
+                    method=method,
+                    switch_time=switch_time,
+                    seed=seed,
+                    arrival_rate=arrival_rate,
+                    run_id=name,
+                    two_way=True,
+                    hold_when_full=hold_when_full,
+                )
+                for name in run_ids
+            ]
+            results = run_controllers([(env_a, config_a), (env_b, config_b)])
+
+    # Only this function knows the length: the controllers and the lights do not use it.
+    results = [replace(result, connecting_length=connecting_length) for result in results]
+    for result in results:
+        save_run_logs(result, LOGS_DIR)
+    return results

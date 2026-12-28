@@ -112,6 +112,7 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             ("arrival_rate", None),
             ("record_snapshots", False),
             ("two_way", None),
+            ("hold_when_full", False),
         ],
         DecisionRecord: [
             (name, no_default)
@@ -170,6 +171,8 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             ],
             ("two_way", None),
             ("snapshot_log", no_default),
+            ("connecting_length", None),
+            ("hold_when_full", False),
         ],
     }
     for cls, expected in expected_fields.items():
@@ -1199,9 +1202,12 @@ def test_save_run_logs_writes_exact_schema_handles_none_and_overwrites(tmp_path:
         "switch_time",
         "crossing_time",
         "ga_config",
+        "connecting_length",
+        "hold_when_full",
     ]
     assert run_data["arrival_rate"] is None
     assert run_data["two_way"] is None
+    assert (run_data["connecting_length"], run_data["hold_when_full"]) == (None, False)
     assert run_data["n_vehicles"] == 2
     assert run_data["ga_config"] == asdict(GAConfig(seed=2))
 

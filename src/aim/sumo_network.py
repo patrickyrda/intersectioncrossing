@@ -339,6 +339,38 @@ def find_netconvert() -> Path:
     return Path(found)
 
 
+def compile_network(
+    nodes_path: Path, edges_path: Path, connections_path: Path, net_path: Path
+) -> Path:
+    """Compile the three plain XML files into ``net_path`` with ``netconvert``; return it.
+
+    Raises:
+        FileNotFoundError: If ``netconvert`` cannot be found.
+        RuntimeError: If ``netconvert`` exits with a non-zero code (message includes stderr).
+    """
+    netconvert = find_netconvert()
+    command = [
+        str(netconvert),
+        "--node-files",
+        str(nodes_path),
+        "--edge-files",
+        str(edges_path),
+        "--connection-files",
+        str(connections_path),
+        "--no-turnarounds",
+        "--output-file",
+        str(net_path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, errors="replace", check=False)
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"netconvert failed with exit code {result.returncode}:\n{result.stderr}"
+        )
+    if result.stderr:
+        logger.debug("netconvert stderr:\n%s", result.stderr)
+    return net_path
+
+
 def build_network(
     out_dir: str | Path,
     config: NetworkConfig | None = None,
@@ -362,31 +394,33 @@ def build_network(
         RuntimeError: If ``netconvert`` exits with a non-zero code (message includes stderr).
     """
     nodes_path, edges_path, connections_path = write_plain_xml(out_dir, config, prefix)
-    netconvert = find_netconvert()
-    net_path = Path(out_dir) / f"{prefix}.net.xml"
-    command = [
-        str(netconvert),
-        "--node-files",
-        str(nodes_path),
-        "--edge-files",
-        str(edges_path),
-        "--connection-files",
-        str(connections_path),
-        "--no-turnarounds",
-        "--output-file",
-        str(net_path),
-    ]
-    result = subprocess.run(command, capture_output=True, text=True, errors="replace", check=False)
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"netconvert failed with exit code {result.returncode}:\n{result.stderr}"
-        )
-    if result.stderr:
-        logger.debug("netconvert stderr:\n%s", result.stderr)
+    net_path = compile_network(
+        nodes_path, edges_path, connections_path, Path(out_dir) / f"{prefix}.net.xml"
+    )
     if not keep_plain_xml:
         for plain_path in (nodes_path, edges_path, connections_path):
             plain_path.unlink(missing_ok=True)
     return net_path
+
+
+def _add_vtype(routes_root: ET.Element, vt: VehicleTypeConfig) -> None:
+    """Add the ``<vType>`` element of ``vt`` to ``routes_root``."""
+    ET.SubElement(
+        routes_root,
+        "vType",
+        {
+            "id": vt.id,
+            "vClass": vt.v_class,
+            "length": _format_number(vt.length),
+            "minGap": _format_number(vt.min_gap),
+            "accel": _format_number(vt.accel),
+            "decel": _format_number(vt.decel),
+            "maxSpeed": _format_number(vt.max_speed),
+            "sigma": _format_number(vt.sigma),
+            "speedDev": _format_number(vt.speed_dev),
+            "tau": _format_number(vt.tau),
+        },
+    )
 
 
 def write_routes(
@@ -455,22 +489,7 @@ def write_routes(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     routes_root = ET.Element("routes")
-    ET.SubElement(
-        routes_root,
-        "vType",
-        {
-            "id": vt.id,
-            "vClass": vt.v_class,
-            "length": _format_number(vt.length),
-            "minGap": _format_number(vt.min_gap),
-            "accel": _format_number(vt.accel),
-            "decel": _format_number(vt.decel),
-            "maxSpeed": _format_number(vt.max_speed),
-            "sigma": _format_number(vt.sigma),
-            "speedDev": _format_number(vt.speed_dev),
-            "tau": _format_number(vt.tau),
-        },
-    )
+    _add_vtype(routes_root, vt)
 
     if two_way:
         for lane in LANES:

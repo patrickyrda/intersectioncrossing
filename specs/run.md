@@ -152,7 +152,8 @@ In `src/aim/runner.py`:
 4. Runs `run_controllers`, A first, with the same `ControllerConfig` for both except
    `run_id`: `f"{run_id}-A"` and `f"{run_id}-B"`. It passes `method`, `switch_time`,
    `seed`, `arrival_rate`, `hold_when_full` and `two_way=True`.
-5. Saves both results with `save_run_logs` and returns them: `[A, B]`.
+5. Writes `connecting_length` into both results (`dataclasses.replace`), saves them with
+   `save_run_logs` and returns them: `[A, B]`.
 
 With `"traffic_lights"`, three things change, as in `run_one`: the network is built with
 `NetworkConfig(two_way=True, junction_type="traffic_light")`, the environments use
@@ -161,8 +162,9 @@ With `"traffic_lights"`, three things change, as in `run_one`: the network is bu
 ([baseline_lights.md](baseline_lights.md#two-intersections-stage-3)).
 
 So each intersection has its own folder, `sumo_output/<run_id>-A/` and
-`sumo_output/<run_id>-B/`, with the usual files. The `run_id` column says which
-intersection a row comes from. The KPIs of the two together are computed from both
+`sumo_output/<run_id>-B/`, with the usual files. Each `run.json` holds `connecting_length`
+and `hold_when_full`, whatever the method. The `run_id` column says which intersection a
+row comes from. The KPIs of the two together are computed from both
 folders ([kpis.md](kpis.md#two-intersections-stage-3)).
 
 The same `(n_cars, seed, arrival_rate)` always gives the same cars, whatever the method,
@@ -229,7 +231,8 @@ Example: `python scripts/run_sumo.py --method hybrid --two-intersections --conne
 Two intersections:
 - `run_two_intersections("fcfs", seed=0, arrival_rate=0.2, crossing_time=2.2, switch_time=1.8, n_cars=20)`
   returns two results with 12 and 13 cars, `collisions == 0` and `teleports == 0`, and
-  writes the four log files in each of the two folders.
+  writes the four log files in each of the two folders, with `connecting_length` 400 and
+  `hold_when_full` `false` in both `run.json`.
 - With `run_two_intersections` replaced by a fake, the command line passes the two new
   options, and `--hold-when-full` without `--two-intersections` stops (no SUMO needed).
 

@@ -11,6 +11,7 @@ import math
 import numbers
 import time
 from collections import Counter
+from collections.abc import Generator
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -37,8 +38,10 @@ __all__ = [
     "RunResult",
     "SnapshotRecord",
     "VehicleLogRow",
+    "control_steps",
     "ready_vehicles",
     "run_controller",
+    "run_controllers",
     "save_run_logs",
     "solve_snapshot",
 ]
@@ -111,6 +114,7 @@ class ControllerConfig:
     arrival_rate: float | None = None
     record_snapshots: bool = False
     two_way: bool | None = None
+    hold_when_full: bool = False
 
     def __post_init__(self) -> None:
         """Validate every field; raise ``ValueError`` naming the faulty field."""
@@ -144,6 +148,8 @@ class ControllerConfig:
             raise ValueError(f"record_snapshots must be a bool, got {self.record_snapshots!r}")
         if self.two_way is not None and not isinstance(self.two_way, bool):
             raise ValueError(f"two_way must be None or a bool, got {self.two_way!r}")
+        if not isinstance(self.hold_when_full, bool):
+            raise ValueError(f"hold_when_full must be a bool, got {self.hold_when_full!r}")
 
 
 @dataclass(frozen=True)
@@ -211,6 +217,8 @@ class RunResult:
     decision_log: list[DecisionRecord]
     two_way: bool | None = None
     snapshot_log: list[SnapshotRecord] = field(default_factory=list)
+    connecting_length: float | None = None
+    hold_when_full: bool = False
 
 
 def ready_vehicles(
@@ -341,13 +349,20 @@ def solve_snapshot(
     return code, solver, order, decision_time_s
 
 
-def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunResult:
+def control_steps(
+    env: SumoEnv, config: ControllerConfig | None = None
+) -> Generator[None, None, RunResult]:
     """Drive an already-started ``SumoEnv`` until done or ``config.max_steps`` steps.
+
+    Pauses before each step, so that several controllers can take turns: each ``next()``
+    runs until the next pause, and the last one ends the generator with its result.
 
     Applies event-driven replanning from the real junction state (via ``ready_vehicles``)
     and releases together the cars that do not conflict: a car goes only when it conflicts
     with no car still held ahead of it in the plan and no released car of another lane
-    that has not left the junction. Does not start or close ``env``.
+    that has not left the junction. With ``hold_when_full``, a car that has no room after
+    the junction stays held too, and only holds the cars behind it in its lane. Does not
+    start or close ``env``.
 
     Args:
         env: Running ``SumoEnv`` (or compatible test double).
@@ -373,6 +388,7 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
     duration_s = 0.0
 
     while not env.is_done() and steps_run < cfg.max_steps:
+        yield  # pause until the next turn
         # 1. Advance
         step_info = env.step()
         t = step_info.time
@@ -471,8 +487,14 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
 
         # 7. Release every car that conflicts with nobody ahead of it
         waiting_ahead: list[Vehicle] = []
+        no_room: list[Vehicle] = []  # held because the connecting road is full
         for v in plan_order:
             on_time = t + _TIME_TOL >= v.arrival_time - cfg.release_lead_time
+            if cfg.hold_when_full:
+                full = on_time and not env.has_room(v, committed_order)
+                if full or any(c.lane == v.lane for c in no_room):
+                    no_room.append(v)  # not in waiting_ahead: the other lanes can go
+                    continue
             held_ahead = any(vehicles_conflict(w, v) for w in waiting_ahead)
             committed = any(c.lane != v.lane and vehicles_conflict(c, v) for c in committed_order)
             just_left = any(
@@ -486,7 +508,7 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
                 committed_order.append(v)  # the next cars of the plan are checked against it
             else:
                 waiting_ahead.append(v)
-        plan_order = waiting_ahead
+        plan_order = [v for v in plan_order if v not in committed_order]
 
     final_records = sorted(env.vehicle_records(), key=lambda r: (r.arrival_time, r.id))
     vehicle_log = [
@@ -537,7 +559,49 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
         decision_log=decision_log,
         two_way=cfg.two_way,
         snapshot_log=snapshot_log,
+        hold_when_full=cfg.hold_when_full,
     )
+
+
+def run_controllers(runs: list[tuple[SumoEnv, ControllerConfig | None]]) -> list[RunResult]:
+    """Run one controller per environment, one step each in turn, until all are finished.
+
+    Args:
+        runs: The environment and the settings of each controller (see ``control_steps``).
+            The environment that moves the simulation must be first.
+
+    Returns:
+        The ``RunResult`` of each controller, in the order of ``runs``.
+
+    Raises:
+        SumoError: If an environment is not running or a SUMO/TraCI error occurs.
+    """
+    loops = [control_steps(env, config) for env, config in runs]
+    results: dict[int, RunResult] = {}
+    while len(results) < len(loops):
+        for i, loop in enumerate(loops):
+            if i not in results:
+                try:
+                    next(loop)
+                except StopIteration as finished:
+                    results[i] = finished.value
+    return [results[i] for i in range(len(loops))]
+
+
+def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunResult:
+    """Run one controller alone until the end: ``run_controllers`` with a single pair.
+
+    Args:
+        env: Running ``SumoEnv`` (or compatible test double).
+        config: Controller settings; ``None`` uses ``ControllerConfig()``.
+
+    Returns:
+        A ``RunResult`` with run metadata and raw KPI logs.
+
+    Raises:
+        SumoError: If ``env`` is not running or a SUMO/TraCI error occurs.
+    """
+    return run_controllers([(env, config)])[0]
 
 
 def _csv_opt(value: float | None) -> float | str:
@@ -560,9 +624,9 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
     """Write the raw KPI log files of ``result`` into ``<out_dir>/<result.run_id>``.
 
     Writes ``vehicles.csv``, ``queues.csv``, ``decisions.csv`` and ``run.json`` (including
-    ``two_way``). When ``result.snapshot_log`` is non-empty, also writes
-    ``snapshots.jsonl``. Overwrites existing files so re-running the same ``run_id`` never
-    appends duplicate rows. Uses only the Python standard library.
+    ``two_way``, ``connecting_length`` and ``hold_when_full``). When ``result.snapshot_log``
+    is non-empty, also writes ``snapshots.jsonl``. Overwrites existing files so re-running
+    the same ``run_id`` never appends duplicate rows. Uses only the Python standard library.
 
     Args:
         result: Completed ``RunResult`` from ``run_controller``.
@@ -645,6 +709,8 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
         "switch_time": result.switch_time,
         "crossing_time": result.crossing_time,
         "ga_config": result.ga_config,
+        "connecting_length": result.connecting_length,
+        "hold_when_full": result.hold_when_full,
     }
     run_path.write_text(json.dumps(run_payload, indent=2) + "\n", encoding="utf-8")
 

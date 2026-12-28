@@ -138,7 +138,8 @@ runs, or in `"seq2seq"` runs if an invalid code falls back to `"fcfs"`),
 `"hybrid"`, `"seq2seq"`, `"traffic_lights"`), `seed`,
 `arrival_rate`, `two_way`, `n_vehicles`, `duration_s`, `collisions`,
 `teleports`, and the parameters used (`switch_time`, `crossing_time`,
-`ga_config`, `seq2seq_model_id`).
+`ga_config`, `seq2seq_model_id`, `connecting_length`, `hold_when_full`; the last two are
+for two intersections).
 
 SUMO only checks collisions inside junctions when asked to
 (`--collision.check-junctions`). Without it, `collisions` stays 0 even when cars
