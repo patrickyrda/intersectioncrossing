@@ -35,6 +35,7 @@ from aim.controller import (
     ControllerConfig,
     DecisionRecord,
     RunResult,
+    SnapshotRecord,
     VehicleLogRow,
     ready_vehicles,
     run_controller,
@@ -109,10 +110,27 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             ("max_steps", MAX_STEPS),
             ("run_id", None),
             ("arrival_rate", None),
+            ("record_snapshots", False),
+            ("two_way", None),
         ],
         DecisionRecord: [
             (name, no_default)
             for name in ("run_id", "time", "n_cars", "solver", "code", "decision_time_s")
+        ],
+        SnapshotRecord: [
+            (name, no_default)
+            for name in (
+                "run_id",
+                "decision_index",
+                "time",
+                "switch_time",
+                "objective",
+                "uncommitted",
+                "ready",
+                "solver",
+                "code",
+                "decision_time_s",
+            )
         ],
         VehicleLogRow: [
             (name, no_default)
@@ -129,35 +147,56 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             )
         ],
         RunResult: [
-            (name, no_default)
-            for name in (
-                "run_id",
-                "method",
-                "seed",
-                "arrival_rate",
-                "n_vehicles",
-                "duration_s",
-                "steps_run",
-                "collisions",
-                "teleports",
-                "objective",
-                "switch_time",
-                "crossing_time",
-                "ga_config",
-                "vehicle_log",
-                "queue_log",
-                "decision_log",
-            )
+            *[
+                (name, no_default)
+                for name in (
+                    "run_id",
+                    "method",
+                    "seed",
+                    "arrival_rate",
+                    "n_vehicles",
+                    "duration_s",
+                    "steps_run",
+                    "collisions",
+                    "teleports",
+                    "objective",
+                    "switch_time",
+                    "crossing_time",
+                    "ga_config",
+                    "vehicle_log",
+                    "queue_log",
+                    "decision_log",
+                )
+            ],
+            ("two_way", None),
+            ("snapshot_log", no_default),
         ],
     }
     for cls, expected in expected_fields.items():
         assert [(f.name, f.default) for f in dataclasses.fields(cls)] == expected
+    snapshot_log_field = next(f for f in dataclasses.fields(RunResult) if f.name == "snapshot_log")
+    assert snapshot_log_field.default_factory is list
+    assert "SnapshotRecord" in controller.__all__
 
     cfg = ControllerConfig()
     assert cfg.method == "fcfs"
     assert cfg.hybrid_max_codes == HYBRID_MAX_CODES
+    assert cfg.record_snapshots is False
+    assert cfg.two_way is None
 
     decision = DecisionRecord("fcfs-s0", 1.0, 3, "fcfs", "LUL", 0.001)
+    snapshot = SnapshotRecord(
+        run_id="fcfs-s0",
+        decision_index=0,
+        time=1.0,
+        switch_time=1.0,
+        objective="clearing_time",
+        uncommitted=(car("L1", 10.0),),
+        ready=(car("L1", 10.0),),
+        solver="fcfs",
+        code="L",
+        decision_time_s=0.001,
+    )
     row = VehicleLogRow("fcfs-s0", "L1", "L", "straight", 10.0, 2.0, 10.0, 10.1, 12.1)
     result = RunResult(
         run_id="fcfs-s0",
@@ -177,9 +216,12 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
         queue_log=[(1.0, "L", 1)],
         decision_log=[decision],
     )
+    assert result.two_way is None
+    assert result.snapshot_log == []
     for instance, attr in (
         (cfg, "method"),
         (decision, "solver"),
+        (snapshot, "code"),
         (row, "entry_time"),
         (result, "collisions"),
     ):
@@ -1148,6 +1190,7 @@ def test_save_run_logs_writes_exact_schema_handles_none_and_overwrites(tmp_path:
         "method",
         "seed",
         "arrival_rate",
+        "two_way",
         "n_vehicles",
         "duration_s",
         "collisions",
@@ -1158,8 +1201,304 @@ def test_save_run_logs_writes_exact_schema_handles_none_and_overwrites(tmp_path:
         "ga_config",
     ]
     assert run_data["arrival_rate"] is None
+    assert run_data["two_way"] is None
     assert run_data["n_vehicles"] == 2
     assert run_data["ga_config"] == asdict(GAConfig(seed=2))
+
+
+# --- Snapshot recording (T40) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("overrides", "field"),
+    [
+        ({"record_snapshots": 1}, "record_snapshots"),
+        ({"record_snapshots": 0}, "record_snapshots"),
+        ({"record_snapshots": "true"}, "record_snapshots"),
+        ({"record_snapshots": "false"}, "record_snapshots"),
+        ({"record_snapshots": None}, "record_snapshots"),
+        ({"record_snapshots": 1.0}, "record_snapshots"),
+        ({"two_way": 1}, "two_way"),
+        ({"two_way": 0}, "two_way"),
+        ({"two_way": "yes"}, "two_way"),
+        ({"two_way": "false"}, "two_way"),
+        ({"two_way": 1.0}, "two_way"),
+    ],
+)
+def test_controller_config_rejects_invalid_record_snapshots_and_two_way(
+    overrides: dict[str, object], field: str
+) -> None:
+    """T40 AC1: non-bool record_snapshots and invalid two_way raise ValueError naming field."""
+    with pytest.raises(ValueError, match=field):
+        ControllerConfig(**overrides)  # type: ignore[arg-type]
+
+
+def test_controller_config_accepts_valid_snapshot_fields_and_run_result_defaults() -> None:
+    """T40 AC1: valid record_snapshots/two_way values and independent default snapshot_log lists."""
+    for rec in (False, True):
+        for tw in (None, False, True):
+            cfg = ControllerConfig(record_snapshots=rec, two_way=tw)
+            assert cfg.record_snapshots is rec
+            assert cfg.two_way is tw
+
+    kwargs = {
+        "run_id": "fcfs-s0",
+        "method": "fcfs",
+        "seed": 0,
+        "arrival_rate": None,
+        "n_vehicles": 0,
+        "duration_s": 0.0,
+        "steps_run": 0,
+        "collisions": 0,
+        "teleports": 0,
+        "objective": "clearing_time",
+        "switch_time": 1.0,
+        "crossing_time": None,
+        "ga_config": None,
+        "vehicle_log": [],
+        "queue_log": [],
+        "decision_log": [],
+    }
+    first = RunResult(**kwargs)  # type: ignore[arg-type]
+    second = RunResult(**kwargs)  # type: ignore[arg-type]
+    assert first.snapshot_log == []
+    assert second.snapshot_log == []
+    assert first.snapshot_log is not second.snapshot_log
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_run_controller_record_snapshots_is_passive_and_matches_decisions(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T40 AC2: recording snapshots is passive and records uncommitted vs ready per decision."""
+
+    def make_env() -> FakeSumoEnv:
+        # L1 enters at 19.0 (still in J at 20.0, clears at 21.5).
+        # At t=20.0: R1 (straight, compatible), U1 (straight, conflicts), L2 (left, same lane).
+        cars = [
+            FakeCar(car("L1", 19.0), detect_time=15.0, passing_time=2.5),
+            FakeCar(car("R1", 20.2), detect_time=20.0, passing_time=2.0),
+            FakeCar(car("U1", 20.5), detect_time=20.0, passing_time=2.0),
+            FakeCar(
+                dataclasses.replace(car("L2", 20.8), movement="left"),
+                detect_time=20.0,
+                passing_time=2.0,
+            ),
+        ]
+        return FakeSumoEnv(cars, start_time=14.9)
+
+    # Stub perf_counter deterministically so decision_log equality is exact including timing.
+    clock_off = itertools.count(start=1.0, step=0.002)
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: next(clock_off))
+    env_off = make_env()
+    cfg_off = ControllerConfig(
+        method=method,
+        objective="clearing_time",
+        switch_time=1.0,
+        seed=3,
+        record_snapshots=False,
+        two_way=True,
+    )
+    res_off = run_controller(env_off, cfg_off)  # type: ignore[arg-type]
+
+    clock_on = itertools.count(start=1.0, step=0.002)
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: next(clock_on))
+    env_on = make_env()
+    cfg_on = ControllerConfig(
+        method=method,
+        objective="clearing_time",
+        switch_time=1.0,
+        seed=3,
+        record_snapshots=True,
+        two_way=True,
+    )
+    res_on = run_controller(env_on, cfg_on)  # type: ignore[arg-type]
+
+    # Passive: logs, releases and holds are identical.
+    assert res_on.vehicle_log == res_off.vehicle_log
+    assert res_on.queue_log == res_off.queue_log
+    assert res_on.decision_log == res_off.decision_log
+    assert env_on.release_calls == env_off.release_calls
+    assert env_on.hold_calls == env_off.hold_calls
+    assert res_off.two_way is True
+    assert res_on.two_way is True
+
+    # Disabled -> empty snapshot_log; enabled -> 1-to-1 with decision_log.
+    assert res_off.snapshot_log == []
+    assert len(res_on.snapshot_log) == len(res_on.decision_log) == 2
+
+    for idx, (snap, dec) in enumerate(zip(res_on.snapshot_log, res_on.decision_log, strict=True)):
+        assert isinstance(snap, SnapshotRecord)
+        assert snap.run_id == res_on.run_id == dec.run_id
+        assert snap.decision_index == idx
+        assert snap.time == dec.time
+        assert snap.switch_time == cfg_on.switch_time
+        assert snap.objective == cfg_on.objective
+        assert snap.solver == dec.solver
+        assert snap.code == dec.code
+        assert snap.decision_time_s == dec.decision_time_s
+        assert isinstance(snap.uncommitted, tuple)
+        assert isinstance(snap.ready, tuple)
+        assert len(snap.uncommitted) == len(snap.ready) == dec.n_cars
+
+    # Mid-run replan (decision_index == 1, t == 20.0): uncommitted keeps original arrival_time,
+    # while ready holds shifted ready copies (R1=20.2, U1=22.0, L2=21.0).
+    mid = res_on.snapshot_log[1]
+    assert mid.time == pytest.approx(20.0)
+    uncommitted_arrivals = {v.id: v.arrival_time for v in mid.uncommitted}
+    ready_arrivals = {v.id: v.arrival_time for v in mid.ready}
+    assert uncommitted_arrivals == {
+        "R1": pytest.approx(20.2),
+        "U1": pytest.approx(20.5),
+        "L2": pytest.approx(20.8),
+    }
+    assert ready_arrivals == {
+        "R1": pytest.approx(20.2),
+        "U1": pytest.approx(22.0),
+        "L2": pytest.approx(21.0),
+    }
+    assert mid.uncommitted != mid.ready
+
+    # two_way is metadata only and never alters controller logic.
+    clock_meta = itertools.count(start=1.0, step=0.002)
+    monkeypatch.setattr(controller.time, "perf_counter", lambda: next(clock_meta))
+    env_false = make_env()
+    res_false = run_controller(
+        env_false,  # type: ignore[arg-type]
+        dataclasses.replace(cfg_on, two_way=False),
+    )
+    assert res_false.two_way is False
+    assert res_false.vehicle_log == res_on.vehicle_log
+    assert res_false.decision_log == res_on.decision_log
+    assert res_false.snapshot_log == res_on.snapshot_log
+
+
+def test_run_controller_record_snapshots_empty_run() -> None:
+    """T40 AC2: 0-step run with record_snapshots=True yields an empty snapshot_log."""
+    res = run_controller(
+        FakeSumoEnv([]),  # type: ignore[arg-type]
+        ControllerConfig(record_snapshots=True, two_way=False),
+    )
+    assert res.two_way is False
+    assert res.decision_log == []
+    assert res.snapshot_log == []
+
+
+def test_save_run_logs_snapshots_jsonl_schema_precision_and_overwrite(tmp_path: Path) -> None:
+    """T40 AC3: two_way in run.json, conditional snapshots.jsonl, overwrite and float precision."""
+    v_u1 = Vehicle("U1", "U", "straight", 20.123456789012345, 2.0 + 1e-12)
+    v_l2 = Vehicle("L2", "L", "left", 20.0 + 1.0 / 3.0, 2.0)
+    v_r1 = Vehicle("R1", "R", "right", 19.0 + math.pi / 10.0, 1.75)
+    ready_u1 = dataclasses.replace(v_u1, arrival_time=22.0 + 1.0 / 7.0)
+    ready_l2 = dataclasses.replace(v_l2, arrival_time=21.0 + 2.0 / 3.0)
+    ready_r1 = dataclasses.replace(v_r1, arrival_time=20.0 + math.pi / 10.0)
+
+    snap0 = SnapshotRecord(
+        run_id="two_way-hybrid-s3",
+        decision_index=0,
+        time=15.125,
+        switch_time=1.0,
+        objective="clearing_time",
+        uncommitted=(v_r1,),
+        ready=(ready_r1,),
+        solver="brute_force",
+        code="R",
+        decision_time_s=0.000123456789,
+    )
+    snap1 = SnapshotRecord(
+        run_id="two_way-hybrid-s3",
+        decision_index=1,
+        time=20.0 + 1.0 / 3.0,
+        switch_time=1.25,
+        objective="average_waiting_time",
+        uncommitted=(v_u1, v_l2),
+        ready=(ready_u1, ready_l2),
+        solver="ga",
+        code="LU",
+        decision_time_s=0.012345678901234,
+    )
+
+    base_result = RunResult(
+        run_id="two_way-hybrid-s3",
+        method="hybrid",
+        seed=3,
+        arrival_rate=0.2,
+        n_vehicles=0,
+        duration_s=25.0,
+        steps_run=250,
+        collisions=0,
+        teleports=0,
+        objective="clearing_time",
+        switch_time=1.0,
+        crossing_time=None,
+        ga_config=asdict(GAConfig(seed=3)),
+        vehicle_log=[],
+        queue_log=[],
+        decision_log=[],
+        two_way=True,
+        snapshot_log=[],
+    )
+
+    # Empty snapshot_log: no snapshots.jsonl created and only 4 keys returned.
+    empty_paths = save_run_logs(base_result, tmp_path)
+    assert set(empty_paths) == {"vehicles", "queues", "decisions", "run"}
+    run_dir = tmp_path / "two_way-hybrid-s3"
+    assert not (run_dir / "snapshots.jsonl").exists()
+    run_data = json.loads(empty_paths["run"].read_text(encoding="utf-8"))
+    assert run_data["two_way"] is True
+
+    # Non-empty snapshot_log: writes snapshots.jsonl and returns "snapshots" key.
+    with_snaps = dataclasses.replace(base_result, two_way=False, snapshot_log=[snap0, snap1])
+    paths = save_run_logs(with_snaps, tmp_path)
+    assert set(paths) == {"vehicles", "queues", "decisions", "run", "snapshots"}
+    assert paths["snapshots"] == run_dir / "snapshots.jsonl"
+    assert paths["snapshots"].is_file()
+    run_data_false = json.loads(paths["run"].read_text(encoding="utf-8"))
+    assert run_data_false["two_way"] is False
+
+    lines = paths["snapshots"].read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    expected_keys = [
+        "run_id",
+        "decision_index",
+        "time",
+        "switch_time",
+        "objective",
+        "uncommitted",
+        "ready",
+        "solver",
+        "code",
+        "decision_time_s",
+    ]
+    expected_vehicle_keys = ["id", "lane", "movement", "arrival_time", "crossing_time"]
+    for raw_line, snap in zip(lines, (snap0, snap1), strict=True):
+        record = json.loads(raw_line)
+        assert list(record.keys()) == expected_keys
+        assert record["run_id"] == snap.run_id
+        assert record["decision_index"] == snap.decision_index
+        assert record["time"] == snap.time
+        assert record["switch_time"] == snap.switch_time
+        assert record["objective"] == snap.objective
+        assert record["solver"] == snap.solver
+        assert record["code"] == snap.code
+        assert record["decision_time_s"] == snap.decision_time_s
+        for field_name, orig_vehicles in (
+            ("uncommitted", snap.uncommitted),
+            ("ready", snap.ready),
+        ):
+            veh_dicts = record[field_name]
+            assert len(veh_dicts) == len(orig_vehicles)
+            for v_dict, orig_v in zip(veh_dicts, orig_vehicles, strict=True):
+                assert list(v_dict.keys()) == expected_vehicle_keys
+                assert Vehicle(**v_dict) == orig_v
+
+    # Repeat call with a shorter snapshot_log overwrites snapshots.jsonl cleanly.
+    overwritten = dataclasses.replace(with_snaps, snapshot_log=[snap0])
+    paths_again = save_run_logs(overwritten, tmp_path)
+    assert paths_again == paths
+    overwritten_lines = paths_again["snapshots"].read_text(encoding="utf-8").splitlines()
+    assert len(overwritten_lines) == 1
+    assert json.loads(overwritten_lines[0])["decision_index"] == 0
 
 
 # --- SUMO integration tests --------------------------------------------------
