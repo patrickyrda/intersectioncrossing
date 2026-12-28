@@ -4,8 +4,9 @@ from pathlib import Path
 
 import pytest
 
+from aim.controller import ControllerConfig, run_controller
 from aim.model import Vehicle
-from aim.sumo_env import SumoEnv, SumoEnvConfig, find_sumo
+from aim.sumo_env import StepInfo, SumoEnv, SumoEnvConfig, find_sumo
 from aim.sumo_network import find_netconvert, write_sumocfg
 from aim.two_intersection_network import Trip, build_two_intersection_network, write_trips
 
@@ -75,3 +76,62 @@ def test_queue_on_both_edges_of_the_connecting_road(
     arrivals = [record.arrival_time for record in records]
     assert arrivals[-1] - arrivals[0] == pytest.approx(21.0, abs=1.0)
     assert env_a.total_collisions == 0
+
+
+def test_full_connecting_road_keeps_the_plan_order() -> None:
+    """Risk: ``hold_when_full`` releases one car too many, or changes the order of the plan.
+
+    The author's test on a fake road never uses the released cars or the lead time, and still
+    passes if the cars without room move to the end of the plan. Here the four steps have room
+    for 1, 1, 0, then 2 cars; every ``D`` and ``L`` car goes to the other intersection.
+    """
+    d1 = Vehicle("D1", "D", "right", 0.0, 10.0)
+    d2 = Vehicle("D2", "D", "right", 0.1, 10.0)
+    others = [
+        Vehicle("L1", "L", "straight", 1.5, 10.0),
+        Vehicle("U1", "U", "straight", 1.6, 10.0),
+        Vehicle("R1", "R", "left", 1.7, 10.0),
+    ]
+    released: list[tuple[int, str]] = []
+
+    class FourStepsEnv:
+        """``D1`` is still in the junction at step 2, and ``U1`` has left it at step 4."""
+
+        total_collisions = total_teleports = 0
+        steps = 0
+
+        def is_done(self) -> bool:
+            return self.steps == 4
+
+        def step(self) -> StepInfo:
+            self.steps += 1
+            return StepInfo([1.0, 2.0, 20.0, 40.0][self.steps - 1], {}, 0, 0, 0)
+
+        def waiting_vehicles(self) -> list[Vehicle]:
+            cars = [d1, d2] if self.steps == 1 else [d2, *others]
+            return [car for car in cars if (3, car.id) not in released]
+
+        def junction_vehicles(self) -> list[str]:
+            return ["D1"] if self.steps == 2 else []
+
+        def vehicle_records(self) -> list[Vehicle]:
+            return []
+
+        queue_records = vehicle_records
+
+        def hold_vehicle(self, veh_id: str) -> bool:
+            return True
+
+        def has_room(self, vehicle: Vehicle, released: list[Vehicle]) -> bool:
+            n_released = sum(car.lane in "DL" for car in released)
+            return vehicle.lane not in "DL" or n_released < [1, 1, 0, 2][self.steps - 1]
+
+        def release_vehicle(self, veh_id: str) -> None:
+            released.append((self.steps, veh_id))
+
+    result = run_controller(FourStepsEnv(), ControllerConfig(hold_when_full=True))
+
+    assert [decision.code for decision in result.decision_log] == ["DD", "DLUR"]
+    # Step 1: D1 takes the last place. Step 2: L1 is too early to count as "no room", so it
+    # still holds U1 and R1. Step 3: only U1 can go. Step 4: L1 is again before R1.
+    assert released == [(1, "D1"), (3, "U1"), (4, "D2")]
