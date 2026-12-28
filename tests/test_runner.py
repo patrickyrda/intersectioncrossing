@@ -153,7 +153,13 @@ def test_run_one_mocked_builds_scenario_runs_method_and_saves_logs(
         run_call = (
             "run_controller",
             ControllerConfig(
-                method=method, switch_time=0.65, seed=3, arrival_rate=0.2, run_id=run_id
+                method=method,
+                switch_time=0.65,
+                seed=3,
+                arrival_rate=0.2,
+                run_id=run_id,
+                record_snapshots=False,
+                two_way=two_way,
             ),
         )
     assert calls == [
@@ -235,6 +241,7 @@ def test_main_placeholder_values_calls_run_one_and_prints_summary(
             "n_cars": 60,
             "gui": False,
             "two_way": False,
+            "record_snapshots": False,
         }
     ]
     out = capsys.readouterr().out
@@ -308,6 +315,110 @@ def test_main_method_is_required_and_restricted(
         script.main([*argv, "--placeholder-values"])
     assert info.value.code == 2
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("method", "bad_value"),
+    [
+        ("fcfs", 1),
+        ("fcfs", 0),
+        ("fcfs", None),
+        ("ga", "yes"),
+        ("hybrid", "true"),
+        ("fcfs", 1.0),
+        ("traffic_lights", 1),
+        ("traffic_lights", True),
+    ],
+)
+def test_run_one_invalid_record_snapshots_raises_before_building(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str, bad_value: object
+) -> None:
+    """T41 AC1: invalid record_snapshots or traffic_lights+True raises before building."""
+    monkeypatch.chdir(tmp_path)
+    calls = _patch_runner(monkeypatch)
+    with pytest.raises(ValueError, match="record_snapshots"):
+        runner.run_one(
+            method,
+            seed=0,
+            arrival_rate=0.2,
+            crossing_time=2.0,
+            switch_time=1.0,
+            record_snapshots=bad_value,  # type: ignore[arg-type]
+        )
+    assert [name for name, _ in calls] == ["result"]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("method", runner.CONTROLLER_METHODS)
+@pytest.mark.parametrize("two_way", [False, True])
+def test_run_one_record_snapshots_forwards_to_controller_without_changing_run_id(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str, two_way: bool
+) -> None:
+    """T41 AC2: controller methods forward record_snapshots and two_way without changing run_id."""
+    assert runner.CONTROLLER_METHODS == ("fcfs", "ga", "hybrid")
+    assert runner.RUN_METHODS == ("fcfs", "ga", "hybrid", "traffic_lights")
+
+    monkeypatch.chdir(tmp_path)
+    calls_off = _patch_runner(monkeypatch)
+    runner.run_one(
+        method,
+        seed=4,
+        arrival_rate=0.2,
+        crossing_time=2.0,
+        switch_time=1.0,
+        n_cars=15,
+        two_way=two_way,
+        record_snapshots=False,
+    )
+    calls_on = _patch_runner(monkeypatch)
+    runner.run_one(
+        method,
+        seed=4,
+        arrival_rate=0.2,
+        crossing_time=2.0,
+        switch_time=1.0,
+        n_cars=15,
+        two_way=two_way,
+        record_snapshots=True,
+    )
+
+    by_off = dict(calls_off)
+    by_on = dict(calls_on)
+    cfg_off: ControllerConfig = by_off["run_controller"]
+    cfg_on: ControllerConfig = by_on["run_controller"]
+    assert cfg_off.record_snapshots is False
+    assert cfg_on.record_snapshots is True
+    assert cfg_off.two_way is two_way
+    assert cfg_on.two_way is two_way
+    assert cfg_on.run_id == cfg_off.run_id
+    assert by_on["build_network"][0] == by_off["build_network"][0]
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_record_snapshots", "expected_two_way"),
+    [
+        ([], False, False),
+        (["--record-snapshots"], True, False),
+        (["--two-way", "--record-snapshots"], True, True),
+    ],
+)
+def test_main_record_snapshots_flag_forwards_to_run_one(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    extra_args: list[str],
+    expected_record_snapshots: bool,
+    expected_two_way: bool,
+) -> None:
+    """T41 AC3: --record-snapshots forwards record_snapshots=True, else False."""
+    monkeypatch.chdir(tmp_path)
+    script = _load_script()
+    calls = _patch_script(monkeypatch, script)
+
+    argv = ["--method", "hybrid", "--placeholder-values", *extra_args]
+    assert script.main(argv) == 0
+    assert len(calls) == 1
+    assert calls[0]["record_snapshots"] is expected_record_snapshots
+    assert calls[0]["two_way"] is expected_two_way
 
 
 def _sumo_available() -> bool:

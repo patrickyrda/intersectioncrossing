@@ -44,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="use DEFAULT_CROSSING_TIME and SWITCH_TIME instead of the calibration file",
     )
     parser.add_argument("--gui", action="store_true", help="open sumo-gui to watch the run")
+    parser.add_argument(
+        "--record-snapshots",
+        action="store_true",
+        help="record per-replan snapshots into snapshots.jsonl",
+    )
     return parser
 
 
@@ -74,6 +79,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_cars=args.n_cars,
         gui=args.gui,
         two_way=args.two_way,
+        record_snapshots=args.record_snapshots,
     )
 
     scenario = (SCENARIO_ROOT / result.run_id).as_posix()

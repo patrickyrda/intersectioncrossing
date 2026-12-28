@@ -46,9 +46,10 @@ def make_run_id(
 ) -> str:
     """Return the run identifier, e.g. ``"ga-r0.2-n60-ct1.75-st0.65-s3"``.
 
-    It contains every input of ``run_one`` except ``gui``, so two different runs never
-    overwrite each other. On two-way roads it starts with ``"two_way-"``. ``:g`` writes the
-    times without rounding noise (``0.6499999999999999`` gives ``0.65``).
+    It contains every input of ``run_one`` except ``gui`` and ``record_snapshots``, so two
+    different runs never overwrite each other. On two-way roads it starts with
+    ``"two_way-"``. ``:g`` writes the times without rounding noise
+    (``0.6499999999999999`` gives ``0.65``).
     """
     prefix = "two_way-" if two_way else ""
     times = f"ct{crossing_time:g}-st{switch_time:g}"
@@ -64,6 +65,7 @@ def run_one(
     n_cars: int = 60,
     gui: bool = False,
     two_way: bool = False,
+    record_snapshots: bool = False,
 ) -> RunResult:
     """Build the scenario, run one method in SUMO and save its raw logs.
 
@@ -77,16 +79,23 @@ def run_one(
         gui: Open ``sumo-gui`` instead of ``sumo``.
         two_way: ``True`` for two-way roads (4 lanes, turns), ``False`` for one-way roads.
             Set here only, so the network, the cars and ``SumoEnv`` always agree.
+        record_snapshots: Record per-replan snapshots into ``snapshots.jsonl`` (controller
+            methods only; never alters ``run_id`` or simulation behavior).
 
     Returns:
         The ``RunResult`` of the run (collisions and teleports are reported, not raised).
 
     Raises:
-        ValueError: If ``method`` is not one of ``RUN_METHODS`` (checked before anything
-            is built or started).
+        ValueError: If ``method`` is not one of ``RUN_METHODS``, ``record_snapshots`` is
+            not a ``bool``, or ``record_snapshots=True`` with ``method="traffic_lights"``
+            (all checked before anything is built or started).
     """
     if method not in RUN_METHODS:
         raise ValueError(f"method must be one of {RUN_METHODS}, got {method!r}")
+    if not isinstance(record_snapshots, bool):
+        raise ValueError(f"record_snapshots must be a bool, got {record_snapshots!r}")
+    if record_snapshots and method == "traffic_lights":
+        raise ValueError("record_snapshots cannot be True when method is 'traffic_lights'")
 
     is_lights = method == "traffic_lights"
     run_id = make_run_id(method, seed, arrival_rate, crossing_time, switch_time, n_cars, two_way)
@@ -123,6 +132,8 @@ def run_one(
                     seed=seed,
                     arrival_rate=arrival_rate,
                     run_id=run_id,
+                    record_snapshots=record_snapshots,
+                    two_way=two_way,
                 ),
             )
 
