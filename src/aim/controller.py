@@ -11,7 +11,7 @@ import math
 import numbers
 import time
 from collections import Counter
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +35,7 @@ __all__ = [
     "ControllerConfig",
     "DecisionRecord",
     "RunResult",
+    "SnapshotRecord",
     "VehicleLogRow",
     "ready_vehicles",
     "run_controller",
@@ -108,6 +109,8 @@ class ControllerConfig:
     max_steps: int = MAX_STEPS
     run_id: str | None = None
     arrival_rate: float | None = None
+    record_snapshots: bool = False
+    two_way: bool | None = None
 
     def __post_init__(self) -> None:
         """Validate every field; raise ``ValueError`` naming the faulty field."""
@@ -137,6 +140,10 @@ class ControllerConfig:
             )
         if self.arrival_rate is not None:
             _validate_positive("arrival_rate", self.arrival_rate)
+        if not isinstance(self.record_snapshots, bool):
+            raise ValueError(f"record_snapshots must be a bool, got {self.record_snapshots!r}")
+        if self.two_way is not None and not isinstance(self.two_way, bool):
+            raise ValueError(f"two_way must be None or a bool, got {self.two_way!r}")
 
 
 @dataclass(frozen=True)
@@ -146,6 +153,22 @@ class DecisionRecord:
     run_id: str
     time: float
     n_cars: int
+    solver: str
+    code: str
+    decision_time_s: float
+
+
+@dataclass(frozen=True)
+class SnapshotRecord:
+    """Exact input and live decision of one replan (specs/snapshot_dataset.md)."""
+
+    run_id: str
+    decision_index: int
+    time: float
+    switch_time: float
+    objective: str
+    uncommitted: tuple[Vehicle, ...]
+    ready: tuple[Vehicle, ...]
     solver: str
     code: str
     decision_time_s: float
@@ -186,6 +209,8 @@ class RunResult:
     vehicle_log: list[VehicleLogRow]
     queue_log: list[tuple[float, str, int]]
     decision_log: list[DecisionRecord]
+    two_way: bool | None = None
+    snapshot_log: list[SnapshotRecord] = field(default_factory=list)
 
 
 def ready_vehicles(
@@ -342,6 +367,7 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
     known_ids: set[str] = set()
     planned_entry_times: dict[str, float] = {}
     decision_log: list[DecisionRecord] = []
+    snapshot_log: list[SnapshotRecord] = []
     crossed: list[tuple[Passage, float]] = []
     steps_run = 0
     duration_s = 0.0
@@ -425,6 +451,21 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
                     decision_time_s=decision_time_s,
                 )
             )
+            if cfg.record_snapshots:
+                snapshot_log.append(
+                    SnapshotRecord(
+                        run_id=run_id,
+                        decision_index=len(decision_log) - 1,
+                        time=t,
+                        switch_time=cfg.switch_time,
+                        objective=cfg.objective,
+                        uncommitted=tuple(uncommitted),
+                        ready=tuple(ready),
+                        solver=solver,
+                        code=code,
+                        decision_time_s=decision_time_s,
+                    )
+                )
             for passage in schedule(plan_order, switch_time=cfg.switch_time):
                 planned_entry_times[passage.vehicle.id] = passage.entry_time
 
@@ -494,6 +535,8 @@ def run_controller(env: SumoEnv, config: ControllerConfig | None = None) -> RunR
         vehicle_log=vehicle_log,
         queue_log=list(env.queue_records()),
         decision_log=decision_log,
+        two_way=cfg.two_way,
+        snapshot_log=snapshot_log,
     )
 
 
@@ -502,11 +545,24 @@ def _csv_opt(value: float | None) -> float | str:
     return "" if value is None else value
 
 
-def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dict[str, Path]:
-    """Write the four raw KPI log files of ``result`` into ``<out_dir>/<result.run_id>``.
+def _vehicle_to_dict(vehicle: Vehicle) -> dict[str, Any]:
+    """Serialize a ``Vehicle`` to the snapshot JSONL dict schema."""
+    return {
+        "id": vehicle.id,
+        "lane": vehicle.lane,
+        "movement": vehicle.movement,
+        "arrival_time": vehicle.arrival_time,
+        "crossing_time": vehicle.crossing_time,
+    }
 
-    Overwrites existing files so re-running the same ``run_id`` never appends duplicate
-    rows. Uses only the Python standard library.
+
+def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dict[str, Path]:
+    """Write the raw KPI log files of ``result`` into ``<out_dir>/<result.run_id>``.
+
+    Writes ``vehicles.csv``, ``queues.csv``, ``decisions.csv`` and ``run.json`` (including
+    ``two_way``). When ``result.snapshot_log`` is non-empty, also writes
+    ``snapshots.jsonl``. Overwrites existing files so re-running the same ``run_id`` never
+    appends duplicate rows. Uses only the Python standard library.
 
     Args:
         result: Completed ``RunResult`` from ``run_controller``.
@@ -514,7 +570,8 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
 
     Returns:
         Mapping ``{"vehicles": ..., "queues": ..., "decisions": ..., "run": ...}`` of
-        the written file paths.
+        the written file paths, plus ``"snapshots"`` iff ``result.snapshot_log`` is
+        non-empty.
     """
     run_dir = Path(out_dir) / result.run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -579,6 +636,7 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
         "method": result.method,
         "seed": result.seed,
         "arrival_rate": result.arrival_rate,
+        "two_way": result.two_way,
         "n_vehicles": result.n_vehicles,
         "duration_s": result.duration_s,
         "collisions": result.collisions,
@@ -590,9 +648,30 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
     }
     run_path.write_text(json.dumps(run_payload, indent=2) + "\n", encoding="utf-8")
 
-    return {
+    paths: dict[str, Path] = {
         "vehicles": vehicles_path,
         "queues": queues_path,
         "decisions": decisions_path,
         "run": run_path,
     }
+
+    if result.snapshot_log:
+        snapshots_path = run_dir / "snapshots.jsonl"
+        with snapshots_path.open("w", encoding="utf-8") as fh:
+            for snap in result.snapshot_log:
+                snap_payload = {
+                    "run_id": snap.run_id,
+                    "decision_index": snap.decision_index,
+                    "time": snap.time,
+                    "switch_time": snap.switch_time,
+                    "objective": snap.objective,
+                    "uncommitted": [_vehicle_to_dict(v) for v in snap.uncommitted],
+                    "ready": [_vehicle_to_dict(v) for v in snap.ready],
+                    "solver": snap.solver,
+                    "code": snap.code,
+                    "decision_time_s": snap.decision_time_s,
+                }
+                fh.write(json.dumps(snap_payload) + "\n")
+        paths["snapshots"] = snapshots_path
+
+    return paths
