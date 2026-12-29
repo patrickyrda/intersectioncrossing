@@ -17,6 +17,9 @@ from aim.fitness import SWITCH_TIME
 from aim.sumo_env import DEFAULT_CROSSING_TIME, find_sumo
 from aim.sumo_network import find_netconvert
 
+# The methods that run_one accepts without a model_path.
+METHODS_WITHOUT_MODEL = ("fcfs", "ga", "hybrid", "traffic_lights")
+
 
 def _fake_sumo(monkeypatch: pytest.MonkeyPatch, result: Any) -> list[str]:
     """Mock only the SUMO-facing calls; keep generate_batch/write_routes/write_sumocfg real."""
@@ -71,7 +74,7 @@ def test_four_methods_get_identical_route_files_and_demands_do_not_overwrite(
     """
     monkeypatch.chdir(tmp_path)
     _fake_sumo(monkeypatch, SimpleNamespace(run_id="x"))
-    for method in runner.RUN_METHODS:
+    for method in METHODS_WITHOUT_MODEL:
         for rate in (0.2, 0.1):
             runner.run_one(
                 method,
@@ -85,17 +88,17 @@ def test_four_methods_get_identical_route_files_and_demands_do_not_overwrite(
     for rate in (0.2, 0.1):
         texts = {
             next(root.glob(f"{m}-r{rate}-*s5/crossing.rou.xml")).read_bytes()
-            for m in runner.RUN_METHODS
+            for m in METHODS_WITHOUT_MODEL
         }
         assert len(texts) == 1, rate
-        for m in runner.RUN_METHODS:
+        for m in METHODS_WITHOUT_MODEL:
             assert next(root.glob(f"{m}-r{rate}-*s5/crossing.sumocfg")).is_file()
     a = next(root.glob("fcfs-r0.2-*s5/crossing.rou.xml")).read_bytes()
     b = next(root.glob("fcfs-r0.1-*s5/crossing.rou.xml")).read_bytes()
     assert a != b
 
 
-@pytest.mark.parametrize("method", runner.RUN_METHODS)
+@pytest.mark.parametrize("method", METHODS_WITHOUT_MODEL)
 def test_collisions_and_teleports_are_reported_not_raised(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str
 ) -> None:
@@ -112,12 +115,12 @@ def test_collisions_and_teleports_are_reported_not_raised(
     assert calls[-1] == "save_run_logs"
 
 
-@pytest.mark.parametrize("method", ["GA", "", "traffic_light", "seq2seq", " fcfs"])
+@pytest.mark.parametrize("method", ["GA", "", "traffic_light", " fcfs"])
 def test_near_miss_method_names_are_rejected_before_anything(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str
 ) -> None:
-    """Risk: loose method matching (case, spaces, singular traffic_light, seq2seq not yet
-    a method) lets a wrong name through. The author only tries "random".
+    """Risk: loose method matching (case, spaces, singular traffic_light) lets a wrong
+    name through. The author only tries "random".
     """
     monkeypatch.chdir(tmp_path)
     calls = _fake_sumo(monkeypatch, SimpleNamespace(run_id="x"))
