@@ -1,8 +1,9 @@
 """One SUMO run for any method, on one-way or two-way roads, with its raw logs saved.
 
 See ``specs/run.md#run_one``. ``run_one`` is the single way to launch our methods
-(``"fcfs"``, ``"ga"``, ``"hybrid"``) and the traffic-light baseline. It never reads a
-calibration file: the caller passes ``crossing_time`` and ``switch_time``.
+(``"fcfs"``, ``"ga"``, ``"hybrid"``, ``"seq2seq"``) and the traffic-light baseline. It
+never reads a calibration file: the caller passes ``crossing_time`` and ``switch_time``.
+Importing this module never imports ``torch``: only a ``"seq2seq"`` run does.
 ``run_two_intersections`` does the same for two adjacent intersections (stage 3).
 """
 
@@ -37,7 +38,7 @@ __all__ = [
     "run_two_intersections",
 ]
 
-CONTROLLER_METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid")
+CONTROLLER_METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid", "seq2seq")
 """Methods run by the V2I controller (``run_controller``)."""
 
 RUN_METHODS: tuple[str, ...] = (*CONTROLLER_METHODS, "traffic_lights")
@@ -58,17 +59,20 @@ def make_run_id(
     switch_time: float,
     n_cars: int,
     two_way: bool,
+    model_id: str | None = None,
 ) -> str:
     """Return the run identifier, e.g. ``"ga-r0.2-n60-ct1.75-st0.65-s3"``.
 
     It contains every input of ``run_one`` except ``gui`` and ``record_snapshots``, so two
     different runs never overwrite each other. On two-way roads it starts with
-    ``"two_way-"``. ``:g`` writes the times without rounding noise
-    (``0.6499999999999999`` gives ``0.65``).
+    ``"two_way-"``. With ``"seq2seq"``, ``model_id`` follows the method:
+    ``"seq2seq-v1-r0.2-n60-ct1.75-st0.65-s3"``. ``:g`` writes the times without rounding
+    noise (``0.6499999999999999`` gives ``0.65``).
     """
     prefix = "two_way-" if two_way else ""
+    name = f"seq2seq-{model_id}" if method == "seq2seq" else method
     times = f"ct{crossing_time:g}-st{switch_time:g}"
-    return f"{prefix}{method}-r{arrival_rate}-n{n_cars}-{times}-s{seed}"
+    return f"{prefix}{name}-r{arrival_rate}-n{n_cars}-{times}-s{seed}"
 
 
 def run_one(
@@ -81,11 +85,12 @@ def run_one(
     gui: bool = False,
     two_way: bool = False,
     record_snapshots: bool = False,
+    model_path: str | Path | None = None,
 ) -> RunResult:
     """Build the scenario, run one method in SUMO and save its raw logs.
 
     Args:
-        method: ``"fcfs"``, ``"ga"``, ``"hybrid"`` or ``"traffic_lights"``.
+        method: ``"fcfs"``, ``"ga"``, ``"hybrid"``, ``"seq2seq"`` or ``"traffic_lights"``.
         seed: Seed of the car batch, of SUMO and of the controller.
         arrival_rate: Mean arrival rate in cars/s per lane.
         crossing_time: Crossing time (s) given to ``SumoEnv``.
@@ -96,14 +101,19 @@ def run_one(
             Set here only, so the network, the cars and ``SumoEnv`` always agree.
         record_snapshots: Record per-replan snapshots into ``snapshots.jsonl`` (controller
             methods only; never alters ``run_id`` or simulation behavior).
+        model_path: Seq2Seq checkpoint folder, or its ``weights.pt`` file. Required with
+            ``"seq2seq"``, ``None`` with every other method.
 
     Returns:
         The ``RunResult`` of the run (collisions and teleports are reported, not raised).
 
     Raises:
         ValueError: If ``method`` is not one of ``RUN_METHODS``, ``record_snapshots`` is
-            not a ``bool``, or ``record_snapshots=True`` with ``method="traffic_lights"``
+            not a ``bool``, ``record_snapshots=True`` with ``method="traffic_lights"``, or
+            ``model_path`` is missing with ``"seq2seq"`` or given with another method
             (all checked before anything is built or started).
+        FileNotFoundError: If ``model_path`` holds no complete checkpoint (also before
+            anything is built).
     """
     if method not in RUN_METHODS:
         raise ValueError(f"method must be one of {RUN_METHODS}, got {method!r}")
@@ -111,9 +121,24 @@ def run_one(
         raise ValueError(f"record_snapshots must be a bool, got {record_snapshots!r}")
     if record_snapshots and method == "traffic_lights":
         raise ValueError("record_snapshots cannot be True when method is 'traffic_lights'")
+    if (method == "seq2seq") != (model_path is not None):
+        raise ValueError(
+            "model_path is required when method is 'seq2seq' and must be None otherwise, "
+            f"got {model_path!r} with method {method!r}"
+        )
+
+    predictor = model_id = None
+    if method == "seq2seq":
+        # Imported here so that importing this module never imports torch.
+        from aim.seq2seq import load_seq2seq_predictor
+
+        predictor = load_seq2seq_predictor(model_path)
+        model_id = predictor.model_id
 
     is_lights = method == "traffic_lights"
-    run_id = make_run_id(method, seed, arrival_rate, crossing_time, switch_time, n_cars, two_way)
+    run_id = make_run_id(
+        method, seed, arrival_rate, crossing_time, switch_time, n_cars, two_way, model_id
+    )
     scenario_dir = SCENARIO_ROOT / run_id
 
     junction_type = "traffic_light" if is_lights else "priority"
@@ -149,6 +174,8 @@ def run_one(
                     run_id=run_id,
                     record_snapshots=record_snapshots,
                     two_way=two_way,
+                    seq2seq_predictor=predictor,
+                    seq2seq_model_id=model_id,
                 ),
             )
 
@@ -185,12 +212,13 @@ def run_two_intersections(
         The results of A and of B, with the run identifiers ``<run_id>-A`` and ``<run_id>-B``.
 
     Raises:
-        ValueError: If ``method`` is not one of ``RUN_METHODS``, or ``hold_when_full=True``
-            with ``method="traffic_lights"`` (both checked before anything is built or
-            started).
+        ValueError: If ``method`` is not one of the four above (``"seq2seq"`` is not
+            supported here), or ``hold_when_full=True`` with ``method="traffic_lights"``
+            (both checked before anything is built or started).
     """
-    if method not in RUN_METHODS:
-        raise ValueError(f"method must be one of {RUN_METHODS}, got {method!r}")
+    methods = ("fcfs", "ga", "hybrid", "traffic_lights")
+    if method not in methods:
+        raise ValueError(f"method must be one of {methods}, got {method!r}")
     if hold_when_full and method == "traffic_lights":
         raise ValueError("hold_when_full cannot be True when method is 'traffic_lights'")
 

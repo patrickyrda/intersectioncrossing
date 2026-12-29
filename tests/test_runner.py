@@ -1,22 +1,26 @@
 """Tests for ``aim.runner.run_one`` and ``scripts/run_sumo.py`` (specs/run.md).
 
 Unit tests mock the SUMO builders, ``SumoEnv`` and the controllers so they run without
-SUMO; the ``@pytest.mark.sumo`` test runs the four methods in real SUMO. Every test
+SUMO; the ``@pytest.mark.sumo`` tests run the five methods in real SUMO. Every test
 runs in a temporary working directory so no file lands in the repo.
 """
 
 import csv
+import importlib.abc
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
 from aim import runner
 from aim.controller import ControllerConfig
+from aim.dataset import build_dataset
 from aim.fitness import SWITCH_TIME
 from aim.sumo_env import DEFAULT_CROSSING_TIME, SumoEnvConfig, find_sumo
 from aim.sumo_network import NetworkConfig, find_netconvert
@@ -106,11 +110,18 @@ def _patch_runner(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any]]:
 def test_run_one_unknown_method_raises_before_building(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """AC1: an unknown method raises ValueError naming method, before anything is built."""
+    """AC1: an unknown method raises ValueError naming method, before anything is built.
+
+    T48: so does "seq2seq" on two intersections, where it is not supported.
+    """
     monkeypatch.chdir(tmp_path)
     calls = _patch_runner(monkeypatch)
     with pytest.raises(ValueError, match="method"):
         runner.run_one("random", seed=0, arrival_rate=0.2, crossing_time=2.0, switch_time=1.0)
+    with pytest.raises(ValueError, match="^method "):
+        runner.run_two_intersections(
+            "seq2seq", seed=0, arrival_rate=0.2, crossing_time=2.0, switch_time=1.0
+        )
     assert [name for name, _ in calls] == ["result"]
     assert list(tmp_path.iterdir()) == []
 
@@ -200,6 +211,74 @@ def test_run_one_mocked_passes_n_cars_and_gui(
     assert by_name["run_controller"].run_id == "fcfs-r0.1-n7-ct2-st1-s1"
 
 
+@pytest.mark.parametrize(
+    ("method", "model_path"),
+    [("seq2seq", None), ("ga", "models/v1"), ("traffic_lights", Path("models/v1"))],
+)
+def test_run_one_invalid_model_path_raises_before_building(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str, model_path: str | Path | None
+) -> None:
+    """T48 AC1: seq2seq without a model, or another method with one, raises before building."""
+    monkeypatch.chdir(tmp_path)
+    calls = _patch_runner(monkeypatch)
+    with pytest.raises(ValueError, match="^model_path "):
+        runner.run_one(method, 0, 0.2, 2.0, 1.0, model_path=model_path)
+    assert [name for name, _ in calls] == ["result"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_importing_runner_never_imports_torch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T48 AC1: a fresh import of aim.runner, and of all it imports, never asks for torch."""
+    attempts: list[str] = []
+
+    class TorchBlocker(importlib.abc.MetaPathFinder):
+        """Records, then refuses, every import of ``torch``."""
+
+        def find_spec(self, fullname: str, path: object = None, target: object = None) -> None:
+            """Refuse ``torch`` and leave every other module to the usual finders."""
+            if fullname.partition(".")[0] == "torch":
+                attempts.append(fullname)
+                raise ImportError(f"import of {fullname!r} blocked by the test")
+
+    for name in list(sys.modules):
+        if name.partition(".")[0] in ("aim", "torch"):
+            monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setattr(sys, "meta_path", [TorchBlocker(), *sys.meta_path])
+
+    assert importlib.import_module("aim.runner") is not runner
+    assert attempts == []
+
+
+def test_run_one_seq2seq_uses_the_id_of_the_loaded_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """T48 AC2: the predictor and its model_id, not the file name, reach run_id and the config."""
+    monkeypatch.chdir(tmp_path)
+    calls = _patch_runner(monkeypatch)
+    predictor = Mock(model_id="v1")
+    load = Mock(return_value=predictor)
+    # A fake module, so that the test does not need PyTorch.
+    fake_module = SimpleNamespace(load_seq2seq_predictor=load)
+    monkeypatch.setitem(sys.modules, "aim.seq2seq", fake_module)
+
+    runner.run_one("seq2seq", 3, 0.2, 2.0, 1.0, two_way=True, model_path="models/v1/weights.pt")
+
+    load.assert_called_once_with("models/v1/weights.pt")
+    run_id = "two_way-seq2seq-v1-r0.2-n60-ct2-st1-s3"
+    by_name = dict(calls)
+    assert by_name["build_network"][0] == Path("sumo") / "runs" / run_id
+    assert by_name["run_controller"] == ControllerConfig(
+        method="seq2seq",
+        switch_time=1.0,
+        seed=3,
+        arrival_rate=0.2,
+        run_id=run_id,
+        two_way=True,
+        seq2seq_predictor=predictor,
+        seq2seq_model_id="v1",
+    )
+
+
 def _patch_script(monkeypatch: pytest.MonkeyPatch, script: ModuleType) -> list[dict[str, Any]]:
     """Replace ``run_one`` in the script with a fake that records its arguments."""
     calls: list[dict[str, Any]] = []
@@ -242,6 +321,7 @@ def test_main_placeholder_values_calls_run_one_and_prints_summary(
             "gui": False,
             "two_way": False,
             "record_snapshots": False,
+            "model_path": None,
         }
     ]
     out = capsys.readouterr().out
@@ -303,11 +383,13 @@ def test_main_missing_calibration_stops_with_its_message(
     assert calls == []
 
 
-@pytest.mark.parametrize("argv", [["--seed", "3"], ["--method", "random"], ["--method", "seq2seq"]])
+@pytest.mark.parametrize(
+    "argv", [["--seed", "3"], ["--method", "random"], ["--method", "brute_force"]]
+)
 def test_main_method_is_required_and_restricted(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, argv: list[str]
 ) -> None:
-    """AC3: --method is required and accepts only the four methods."""
+    """AC3: --method is required and accepts only the five methods."""
     monkeypatch.chdir(tmp_path)
     script = _load_script()
     calls = _patch_script(monkeypatch, script)
@@ -349,14 +431,14 @@ def test_run_one_invalid_record_snapshots_raises_before_building(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("method", runner.CONTROLLER_METHODS)
+@pytest.mark.parametrize("method", ["fcfs", "ga", "hybrid"])
 @pytest.mark.parametrize("two_way", [False, True])
 def test_run_one_record_snapshots_forwards_to_controller_without_changing_run_id(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str, two_way: bool
 ) -> None:
     """T41 AC2: controller methods forward record_snapshots and two_way without changing run_id."""
-    assert runner.CONTROLLER_METHODS == ("fcfs", "ga", "hybrid")
-    assert runner.RUN_METHODS == ("fcfs", "ga", "hybrid", "traffic_lights")
+    assert runner.CONTROLLER_METHODS == ("fcfs", "ga", "hybrid", "seq2seq")
+    assert runner.RUN_METHODS == ("fcfs", "ga", "hybrid", "seq2seq", "traffic_lights")
 
     monkeypatch.chdir(tmp_path)
     calls_off = _patch_runner(monkeypatch)
@@ -421,6 +503,24 @@ def test_main_record_snapshots_flag_forwards_to_run_one(
     assert calls[0]["two_way"] is expected_two_way
 
 
+def test_main_model_path_forwards_to_run_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """T48 AC2: --model-path reaches run_one as a Path; with --two-intersections it stops."""
+    monkeypatch.chdir(tmp_path)
+    script = _load_script()
+    calls = _patch_script(monkeypatch, script)
+
+    argv = ["--model-path", "models/v1", "--placeholder-values"]
+    assert script.main(["--method", "seq2seq", *argv]) == 0
+    assert (calls[0]["method"], calls[0]["model_path"]) == ("seq2seq", Path("models/v1"))
+
+    monkeypatch.setattr(script, "run_two_intersections", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as info:
+        script.main(["--method", "ga", "--two-intersections", *argv])
+    assert info.value.code == 2
+
+
 def _sumo_available() -> bool:
     """Return whether sumo, netconvert and traci are all installed."""
     try:
@@ -447,7 +547,7 @@ def test_run_one_real_sumo_four_methods_safe_and_paired(
     """AC4, T37 AC3: the four methods run 20 cars safely, write the logs, see the same cars."""
     monkeypatch.chdir(tmp_path)
     cars: dict[str, set[tuple[str, str, str]]] = {}
-    for method in runner.RUN_METHODS:
+    for method in ("fcfs", "ga", "hybrid", "traffic_lights"):
         result = runner.run_one(
             method,
             seed=0,
@@ -471,3 +571,35 @@ def test_run_one_real_sumo_four_methods_safe_and_paired(
         cars[method] = {(row["id"], row["lane"], row["movement"]) for row in rows}
     assert len(cars["fcfs"]) == 20
     assert all(seen == cars["fcfs"] for seen in cars.values())
+
+
+@pytest.mark.sumo
+@requires_sumo
+def test_run_one_real_sumo_seq2seq_is_safe(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """T48 AC3: a tiny trained model drives 20 two-way cars safely and is named in run.json."""
+    # Imported here: the other tests of this file run without PyTorch.
+    from aim.seq2seq import Seq2SeqConfig, TrainConfig, save_seq2seq_model, train_seq2seq
+
+    monkeypatch.chdir(tmp_path)
+    dataset = build_dataset(24, n_cars_range=(2, 6), two_way=True)
+    model = train_seq2seq(dataset, Seq2SeqConfig(hidden_size=16), TrainConfig(epochs=2))
+    save_seq2seq_model("models/v1", model)
+
+    result = runner.run_one(
+        "seq2seq",
+        seed=0,
+        arrival_rate=0.2,
+        crossing_time=2.0,
+        switch_time=1.0,
+        n_cars=20,
+        two_way=True,
+        model_path="models/v1",
+    )
+
+    assert (result.collisions, result.teleports) == (0, 0)
+    assert len(result.vehicle_log) == 20
+    assert all(row.exit_time is not None for row in result.vehicle_log)
+    assert {row.solver for row in result.decision_log} == {"seq2seq"}  # never the fallback
+    run_path = Path("sumo_output") / "two_way-seq2seq-v1-r0.2-n20-ct2-st1-s0" / "run.json"
+    run = json.loads(run_path.read_text(encoding="utf-8"))
+    assert (run["method"], run["seq2seq_model_id"]) == ("seq2seq", "v1")

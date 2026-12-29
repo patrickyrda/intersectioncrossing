@@ -9,12 +9,14 @@ Usage, from the repo root with the virtual environment active:
     python scripts/run_sumo.py --method ga --seed 3 --arrival-rate 0.2
     python scripts/run_sumo.py --method traffic_lights --placeholder-values --gui
     python scripts/run_sumo.py --method ga --two-way --placeholder-values
+    python scripts/run_sumo.py --method seq2seq --model-path models/v1 --two-way
     python scripts/run_sumo.py --method hybrid --two-intersections --connecting-length 100
 """
 
 import argparse
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from aim.calibration import CALIBRATION_PATH, CALIBRATION_TWO_WAY_PATH, load_calibration
 from aim.fitness import SWITCH_TIME
@@ -52,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="record per-replan snapshots into snapshots.jsonl",
     )
     parser.add_argument(
+        "--model-path",
+        type=Path,
+        help="Seq2Seq checkpoint folder or its weights.pt (only with --method seq2seq, required)",
+    )
+    parser.add_argument(
         "--two-intersections",
         action="store_true",
         help="two adjacent intersections, always on two-way roads",
@@ -74,8 +81,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Run one SUMO run from the command-line arguments, print a summary and return 0."""
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.two_intersections and args.record_snapshots:
-        parser.error("--record-snapshots does not work with --two-intersections")
+    if args.two_intersections and (args.record_snapshots or args.model_path is not None):
+        parser.error("--record-snapshots and --model-path do not work with --two-intersections")
     if not args.two_intersections and (args.connecting_length is not None or args.hold_when_full):
         parser.error("--connecting-length and --hold-when-full need --two-intersections")
 
@@ -121,6 +128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gui=args.gui,
             two_way=args.two_way,
             record_snapshots=args.record_snapshots,
+            model_path=args.model_path,
         )
         run_id = result.run_id
         roads = f"two_way: {'yes' if args.two_way else 'no'}"
