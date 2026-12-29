@@ -238,6 +238,9 @@ learning/scratch/
 # Generated datasets (specs/dataset.md)
 data/
 
+# Trained Seq2Seq model checkpoints (specs/seq2seq.md)
+models/
+
 # Generated SUMO network, route and config files (specs/sumo_network.md)
 sumo/
 
