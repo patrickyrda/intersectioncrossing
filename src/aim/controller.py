@@ -1,17 +1,19 @@
 """Passing-order controller: configuration, records, ready times, solver, loop and logs.
 
-See ``specs/controller.md``. This module never imports ``traci``: it talks to SUMO
-exclusively through ``SumoEnv``'s public methods, so every pure helper and the control
-loop itself can be unit-tested without SUMO installed.
+See ``specs/controller.md``. This module never imports ``traci`` or ``torch``: it talks to
+SUMO exclusively through ``SumoEnv``'s public methods and to Seq2Seq through the
+``seq2seq_predictor`` callable, so every pure helper and the control loop itself can be
+unit-tested without SUMO or PyTorch installed.
 """
 
 import csv
 import json
+import logging
 import math
 import numbers
 import time
 from collections import Counter
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -36,6 +38,7 @@ __all__ = [
     "ControllerConfig",
     "DecisionRecord",
     "RunResult",
+    "Seq2SeqPredictorFn",
     "SnapshotRecord",
     "VehicleLogRow",
     "control_steps",
@@ -46,11 +49,16 @@ __all__ = [
     "solve_snapshot",
 ]
 
-METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid")
+logger = logging.getLogger(__name__)
+
+METHODS: tuple[str, ...] = ("fcfs", "ga", "hybrid", "seq2seq")
 """Live snapshot-solving methods accepted by ``ControllerConfig.method``."""
 
-SOLVERS: tuple[str, ...] = ("fcfs", "ga", "brute_force")
+SOLVERS: tuple[str, ...] = ("fcfs", "ga", "brute_force", "seq2seq")
 """Algorithm values recorded in ``DecisionRecord.solver``."""
+
+Seq2SeqPredictorFn = Callable[[list[Vehicle], float], str]
+"""Seq2Seq model seen as a function ``(ready, switch_time) -> code``."""
 
 HYBRID_MAX_CODES: int = 10_000
 """Largest ``count_codes(snapshot)`` that ``"hybrid"`` solves exactly with brute force."""
@@ -115,6 +123,8 @@ class ControllerConfig:
     record_snapshots: bool = False
     two_way: bool | None = None
     hold_when_full: bool = False
+    seq2seq_predictor: Seq2SeqPredictorFn | None = None
+    seq2seq_model_id: str | None = None
 
     def __post_init__(self) -> None:
         """Validate every field; raise ``ValueError`` naming the faulty field."""
@@ -133,15 +143,14 @@ class ControllerConfig:
         _validate_non_negative("switch_clearance_s", self.switch_clearance_s)
         if not _is_int(self.max_steps) or self.max_steps < 1:
             raise ValueError(f"max_steps must be an int >= 1, got {self.max_steps!r}")
-        if self.run_id is not None and (
-            not isinstance(self.run_id, str)
-            or not self.run_id.strip()
-            or "/" in self.run_id
-            or "\\" in self.run_id
-        ):
-            raise ValueError(
-                f"run_id must be None or a non-empty str without '/' or '\\', got {self.run_id!r}"
-            )
+        for name in ("run_id", "seq2seq_model_id"):
+            value = getattr(self, name)
+            if value is not None and (
+                not isinstance(value, str) or not value.strip() or "/" in value or "\\" in value
+            ):
+                raise ValueError(
+                    f"{name} must be None or a non-empty str without '/' or '\\', got {value!r}"
+                )
         if self.arrival_rate is not None:
             _validate_positive("arrival_rate", self.arrival_rate)
         if not isinstance(self.record_snapshots, bool):
@@ -150,6 +159,12 @@ class ControllerConfig:
             raise ValueError(f"two_way must be None or a bool, got {self.two_way!r}")
         if not isinstance(self.hold_when_full, bool):
             raise ValueError(f"hold_when_full must be a bool, got {self.hold_when_full!r}")
+        predictor = self.seq2seq_predictor
+        if not callable(predictor) and (predictor is not None or self.method == "seq2seq"):
+            raise ValueError(
+                "seq2seq_predictor must be a callable (or None if method is not 'seq2seq'), "
+                f"got {predictor!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -219,6 +234,7 @@ class RunResult:
     snapshot_log: list[SnapshotRecord] = field(default_factory=list)
     connecting_length: float | None = None
     hold_when_full: bool = False
+    seq2seq_model_id: str | None = None
 
 
 def ready_vehicles(
@@ -285,9 +301,10 @@ def solve_snapshot(
 ) -> tuple[str, str, list[Vehicle], float]:
     """Solve one live snapshot and return ``(code, solver, order, decision_time_s)``.
 
-    FCFS ranks cars by their original arrival times (``vehicles``), while the GA and
-    brute force optimize the real junction state (``ready``). ``order`` is always
-    decoded on ``ready`` (or ``vehicles`` when ``ready`` is ``None``).
+    FCFS ranks cars by their original arrival times (``vehicles``), while the GA, brute
+    force and Seq2Seq use the real junction state (``ready``). ``order`` is always
+    decoded on ``ready`` (or ``vehicles`` when ``ready`` is ``None``). If the Seq2Seq
+    predictor answers an invalid code, a warning is logged and FCFS solves the snapshot.
 
     Args:
         vehicles: Snapshot vehicles with original arrival times; not modified.
@@ -313,12 +330,10 @@ def solve_snapshot(
         if actual != expected:
             raise ValueError("ready must have the same vehicle ids and lanes as vehicles")
 
-    if config.method == "fcfs":
-        solver = "fcfs"
-    elif config.method == "ga":
-        solver = "ga"
-    else:
+    if config.method == "hybrid":
         solver = "brute_force" if count_codes(vehicles) <= config.hybrid_max_codes else "ga"
+    else:
+        solver = config.method
 
     if not vehicles:
         return "", solver, [], 0.0
@@ -336,6 +351,14 @@ def solve_snapshot(
             seed=config.seed + decision_index,
         )
         code = run_ga(effective_ready, eff_ga).best_code
+    elif solver == "seq2seq":
+        code = config.seq2seq_predictor(effective_ready, config.switch_time)
+        try:
+            decode(code, effective_ready)
+        except ValueError as error:
+            logger.warning("invalid Seq2Seq prediction, FCFS is used instead: %s", error)
+            solver = "fcfs"
+            code = fcfs(vehicles)
     else:
         code = brute_force(
             effective_ready,
@@ -560,6 +583,7 @@ def control_steps(
         two_way=cfg.two_way,
         snapshot_log=snapshot_log,
         hold_when_full=cfg.hold_when_full,
+        seq2seq_model_id=cfg.seq2seq_model_id,
     )
 
 
@@ -624,9 +648,10 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
     """Write the raw KPI log files of ``result`` into ``<out_dir>/<result.run_id>``.
 
     Writes ``vehicles.csv``, ``queues.csv``, ``decisions.csv`` and ``run.json`` (including
-    ``two_way``, ``connecting_length`` and ``hold_when_full``). When ``result.snapshot_log``
-    is non-empty, also writes ``snapshots.jsonl``. Overwrites existing files so re-running
-    the same ``run_id`` never appends duplicate rows. Uses only the Python standard library.
+    ``two_way``, ``connecting_length``, ``hold_when_full`` and ``seq2seq_model_id``). When
+    ``result.snapshot_log`` is non-empty, also writes ``snapshots.jsonl``. Overwrites
+    existing files so re-running the same ``run_id`` never appends duplicate rows. Uses
+    only the Python standard library.
 
     Args:
         result: Completed ``RunResult`` from ``run_controller``.
@@ -711,6 +736,7 @@ def save_run_logs(result: RunResult, out_dir: str | Path = "sumo_output") -> dic
         "ga_config": result.ga_config,
         "connecting_length": result.connecting_length,
         "hold_when_full": result.hold_when_full,
+        "seq2seq_model_id": result.seq2seq_model_id,
     }
     run_path.write_text(json.dumps(run_payload, indent=2) + "\n", encoding="utf-8")
 

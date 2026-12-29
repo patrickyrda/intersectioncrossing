@@ -69,6 +69,11 @@ def car(id: str, arrival: float, crossing: float = 2.0) -> Vehicle:
     )
 
 
+def predict_fcfs(ready: list[Vehicle], switch_time: float) -> str:
+    """Fake Seq2Seq predictor: answer the FCFS code of the ready cars, which is always valid."""
+    return fcfs(ready)
+
+
 class TraciImportRecorder(importlib.abc.MetaPathFinder):
     """Meta-path finder that records, then refuses, every attempt to import ``traci``."""
 
@@ -88,8 +93,8 @@ class TraciImportRecorder(importlib.abc.MetaPathFinder):
 
 def test_constants_and_frozen_dataclasses_match_spec() -> None:
     """AC1: public constants and frozen dataclass fields/defaults match the spec."""
-    assert METHODS == ("fcfs", "ga", "hybrid")
-    assert SOLVERS == ("fcfs", "ga", "brute_force")
+    assert METHODS == ("fcfs", "ga", "hybrid", "seq2seq")
+    assert SOLVERS == ("fcfs", "ga", "brute_force", "seq2seq")
     assert HYBRID_MAX_CODES == 10_000
     assert TIE_STEP == 0.01
     assert RELEASE_LEAD_TIME == 3.0
@@ -113,6 +118,8 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             ("record_snapshots", False),
             ("two_way", None),
             ("hold_when_full", False),
+            ("seq2seq_predictor", None),
+            ("seq2seq_model_id", None),
         ],
         DecisionRecord: [
             (name, no_default)
@@ -173,6 +180,7 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
             ("snapshot_log", no_default),
             ("connecting_length", None),
             ("hold_when_full", False),
+            ("seq2seq_model_id", None),
         ],
     }
     for cls, expected in expected_fields.items():
@@ -180,6 +188,7 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
     snapshot_log_field = next(f for f in dataclasses.fields(RunResult) if f.name == "snapshot_log")
     assert snapshot_log_field.default_factory is list
     assert "SnapshotRecord" in controller.__all__
+    assert "Seq2SeqPredictorFn" in controller.__all__
 
     cfg = ControllerConfig()
     assert cfg.method == "fcfs"
@@ -236,7 +245,6 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
     ("overrides", "field"),
     [
         ({"method": "brute_force"}, "method"),
-        ({"method": "seq2seq"}, "method"),
         ({"method": ""}, "method"),
         ({"method": None}, "method"),
         ({"objective": "throughput"}, "objective"),
@@ -277,6 +285,12 @@ def test_constants_and_frozen_dataclasses_match_spec() -> None:
         ({"arrival_rate": math.nan}, "arrival_rate"),
         ({"arrival_rate": math.inf}, "arrival_rate"),
         ({"arrival_rate": True}, "arrival_rate"),
+        ({"method": "seq2seq"}, "seq2seq_predictor"),
+        ({"seq2seq_predictor": "v1"}, "seq2seq_predictor"),
+        ({"seq2seq_model_id": ""}, "seq2seq_model_id"),
+        ({"seq2seq_model_id": "models/v1"}, "seq2seq_model_id"),
+        ({"seq2seq_model_id": "models\\v1"}, "seq2seq_model_id"),
+        ({"seq2seq_model_id": 1}, "seq2seq_model_id"),
     ],
 )
 def test_controller_config_rejects_invalid_values(overrides: dict[str, object], field: str) -> None:
@@ -453,11 +467,11 @@ def test_ready_copies_give_the_schedule_that_follows_the_passages() -> None:
 
 @pytest.mark.parametrize(
     ("method", "expected_solver"),
-    [("fcfs", "fcfs"), ("ga", "ga"), ("hybrid", "brute_force")],
+    [("fcfs", "fcfs"), ("ga", "ga"), ("hybrid", "brute_force"), ("seq2seq", "seq2seq")],
 )
 def test_solve_snapshot_empty_vehicles(method: str, expected_solver: str) -> None:
     """AC5: empty snapshot returns ('', solver, [], 0.0), with 'brute_force' for 'hybrid'."""
-    cfg = ControllerConfig(method=method)
+    cfg = ControllerConfig(method=method, seq2seq_predictor=predict_fcfs)
     code, solver, order, dt = solve_snapshot([], cfg)
     assert code == ""
     assert solver == expected_solver
@@ -655,6 +669,39 @@ def test_solve_snapshot_hybrid_switches_between_brute_force_and_ga(
     assert solver_large == "ga"
     assert order_large == decode(code_large, large)
     assert dt_large >= 0.0
+
+
+@pytest.mark.parametrize(
+    ("predicted", "expected_code", "expected_solver", "expected_logs"),
+    [("LU", "LU", "seq2seq", []), ("LL", "UL", "fcfs", ["WARNING"])],
+)
+def test_solve_snapshot_seq2seq_valid_code_and_fcfs_fallback(
+    predicted: str,
+    expected_code: str,
+    expected_solver: str,
+    expected_logs: list[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """T47 AC2: a valid prediction is kept; an invalid one logs a warning and gives FCFS."""
+    vehicles = [car("U1", 20.5), car("L2", 21.0)]
+    passages = [Passage(car("L1", 19.0), 19.0, 21.0)]
+    ready = ready_vehicles(vehicles, now=20.0, passages=passages, switch_time=1.5)
+    assert (fcfs(vehicles), fcfs(ready)) == ("UL", "LU")  # the fallback must use vehicles
+    calls: list[tuple[list[Vehicle], float]] = []
+
+    def predictor(cars: list[Vehicle], switch_time: float) -> str:
+        """Record the arguments and answer the code of the test case."""
+        calls.append((cars, switch_time))
+        return predicted
+
+    cfg = ControllerConfig(method="seq2seq", switch_time=1.5, seq2seq_predictor=predictor)
+    code, solver, order, dt = solve_snapshot(vehicles, cfg, ready=ready)
+
+    assert (code, solver) == (expected_code, expected_solver)
+    assert order == decode(expected_code, ready)
+    assert dt > 0.0
+    assert calls == [(ready, 1.5)]
+    assert [r.levelname for r in caplog.records] == expected_logs
 
 
 # --- Import without traci ----------------------------------------------------
@@ -1204,12 +1251,28 @@ def test_save_run_logs_writes_exact_schema_handles_none_and_overwrites(tmp_path:
         "ga_config",
         "connecting_length",
         "hold_when_full",
+        "seq2seq_model_id",
     ]
     assert run_data["arrival_rate"] is None
     assert run_data["two_way"] is None
+    assert run_data["seq2seq_model_id"] is None
     assert (run_data["connecting_length"], run_data["hold_when_full"]) == (None, False)
     assert run_data["n_vehicles"] == 2
     assert run_data["ga_config"] == asdict(GAConfig(seed=2))
+
+
+def test_seq2seq_run_saves_the_model_id_but_not_the_predictor(tmp_path: Path) -> None:
+    """T47 AC3: a seq2seq run writes its model id in run.json, never its predictor."""
+    env = FakeSumoEnv([FakeCar(car("L1", 1.0), 0.2), FakeCar(car("U1", 1.5), 0.2)])
+    cfg = ControllerConfig(method="seq2seq", seq2seq_predictor=predict_fcfs, seq2seq_model_id="v1")
+
+    result = run_controller(env, cfg)  # type: ignore[arg-type]
+    raw_json = save_run_logs(result, tmp_path)["run"].read_text(encoding="utf-8")
+
+    assert [(d.code, d.solver) for d in result.decision_log] == [("LU", "seq2seq")]
+    assert result.seq2seq_model_id == "v1"
+    assert json.loads(raw_json)["seq2seq_model_id"] == "v1"
+    assert "seq2seq_predictor" not in raw_json
 
 
 # --- Snapshot recording (T40) ------------------------------------------------
@@ -1304,6 +1367,7 @@ def test_run_controller_record_snapshots_is_passive_and_matches_decisions(
         seed=3,
         record_snapshots=False,
         two_way=True,
+        seq2seq_predictor=predict_fcfs,
     )
     res_off = run_controller(env_off, cfg_off)  # type: ignore[arg-type]
 
@@ -1317,6 +1381,7 @@ def test_run_controller_record_snapshots_is_passive_and_matches_decisions(
         seed=3,
         record_snapshots=True,
         two_way=True,
+        seq2seq_predictor=predict_fcfs,
     )
     res_on = run_controller(env_on, cfg_on)  # type: ignore[arg-type]
 
@@ -1529,7 +1594,7 @@ requires_sumo = pytest.mark.skipif(
 
 @pytest.mark.sumo
 @requires_sumo
-@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("method", ("fcfs", "ga", "hybrid"))
 def test_sumo_run_controller_and_save_run_logs(method: str, tmp_path: Path) -> None:
     """T18 AC7: fcfs, ga and hybrid run cleanly in SUMO with zero collisions and valid logs."""
     scenario_dir = tmp_path / "scenario"
