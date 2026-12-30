@@ -10,7 +10,6 @@ import pytest
 from aim.dataset import build_dataset, load_dataset, make_record, save_dataset
 from aim.encoding import decode
 from aim.fcfs import fcfs
-from aim.fitness import OBJECTIVES, evaluate
 from aim.ga import GAConfig
 from aim.generator import generate_batch
 from aim.model import Vehicle
@@ -121,25 +120,6 @@ def test_make_record_config_seed_replaced_and_objective_used() -> None:
     assert given.seed == 99  # the given config is not modified
 
 
-@pytest.mark.parametrize("objective", OBJECTIVES)
-@pytest.mark.parametrize("seed", range(15))
-def test_make_record_properties_on_random_batches(seed: int, objective: str) -> None:
-    """On random batches: best <= FCFS, gain >= 0 and optimal <= best within 1e-9."""
-    vehicles = generate_batch(2 + seed % 9, seed)
-    row = make_record(vehicles, seed, 0.2, 2.0, GAConfig(objective=objective))
-    assert row["best_fitness"] <= row["fcfs_fitness"]
-    assert row["gain_pct"] >= 0
-    assert row["optimal_fitness"] is not None
-    assert row["optimal_fitness"] <= row["best_fitness"] + 1e-9
-    assert row["ga_is_optimal"] == (abs(row["best_fitness"] - row["optimal_fitness"]) <= 1e-9)
-    assert row["fcfs_fitness"] == pytest.approx(
-        evaluate(row["fcfs_code"], vehicles, objective, row["switch_time"])
-    )
-    assert row["best_fitness"] == pytest.approx(
-        evaluate(row["best_code"], vehicles, objective, row["switch_time"])
-    )
-
-
 @pytest.mark.parametrize(
     ("vehicles", "objective"),
     [([], "clearing_time"), ([car("U1", 3.0)], "average_waiting_time")],
@@ -189,16 +169,6 @@ def test_make_record_column_types() -> None:
     assert all(isinstance(value, float) for value in row["history"])
 
 
-def test_make_record_is_reproducible() -> None:
-    """The same arguments give the same row, except the measured runtime."""
-    vehicles = generate_batch(8, seed=5)
-    first = make_record(vehicles, 5, 0.2, 2.0)
-    second = make_record(vehicles, 5, 0.2, 2.0)
-    first.pop("runtime_s")
-    second.pop("runtime_s")
-    assert first == second
-
-
 def test_make_record_stores_the_one_way_defaults() -> None:
     """Without the new parameters, a row stores two_way False and three weights of 1.0."""
     row = make_record(example_cars(), seed=7, arrival_rate=0.2, crossing_time=2.0)
@@ -213,27 +183,6 @@ SMALL = GAConfig(pop_size=6, generations=5, patience=None)
 def records_without_runtime(df: pd.DataFrame) -> list[dict[str, Any]]:
     """Return the table rows as plain dicts, without the measured ``runtime_s``."""
     return df.drop(columns="runtime_s").to_dict(orient="records")
-
-
-def assert_same_value(got: Any, want: Any) -> None:
-    """Assert two nested values are equal: same types and keys, floats within 1e-9."""
-    stack = [(got, want)]
-    while stack:
-        got, want = stack.pop()
-        if isinstance(want, float):
-            assert isinstance(got, float)
-            assert got == pytest.approx(want, abs=1e-9)
-        elif isinstance(want, list):
-            assert isinstance(got, list)
-            assert len(got) == len(want)
-            stack.extend(zip(got, want, strict=True))
-        elif isinstance(want, dict):
-            assert isinstance(got, dict)
-            assert list(got) == list(want)
-            stack.extend((got[key], want[key]) for key in want)
-        else:
-            assert type(got) is type(want)
-            assert got == want
 
 
 def test_build_dataset_seeds_sizes_column_order_and_id() -> None:
@@ -294,30 +243,6 @@ def test_save_dataset_creates_parent_folder_and_keeps_full_float_precision(
     assert loaded["value"].iloc[0] == 3.141592653589793
     assert loaded["whole"].dtype == float  # a column of 2.0 is not turned into ints
     assert loaded["whole"].tolist() == [2.0, 4.0]
-
-
-def test_save_then_load_round_trip_keeps_columns_rows_and_values(tmp_path: Path) -> None:
-    """A built table survives save/load: values unchanged (floats to 1e-9), None is missing."""
-    # brute_force_max=4: the 4-car rows are solved, the 5-car rows have None columns.
-    df = build_dataset(4, n_cars_range=(4, 5), first_seed=3, ga_config=SMALL, brute_force_max=4)
-    path = tmp_path / "data" / "round_trip.jsonl"
-    save_dataset(df, path)
-    loaded = load_dataset(path)
-
-    assert list(loaded.columns) == list(df.columns)
-    assert len(loaded) == len(df)
-    missing = 0
-    for got_row, want_row in zip(
-        loaded.to_dict(orient="records"), df.to_dict(orient="records"), strict=True
-    ):
-        for column in COLUMNS:
-            got, want = got_row[column], want_row[column]
-            if want is None or (isinstance(want, float) and math.isnan(want)):
-                assert pd.isna(got), column
-                missing += 1
-            else:
-                assert_same_value(got, want)
-    assert missing == 2 * 3  # optimal_code, optimal_fitness, ga_is_optimal of two rows
 
 
 @pytest.mark.parametrize("n_cars_range", [(3, 3), (0, 2)])

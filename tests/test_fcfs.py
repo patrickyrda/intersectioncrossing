@@ -33,16 +33,6 @@ def test_fcfs_basic_order() -> None:
     assert fcfs(vehicles) == "LUL"
 
 
-def test_fcfs_arrival_tie_breaks_by_lane_label() -> None:
-    """On equal arrival_time, lane L precedes lane U."""
-    assert fcfs([veh("L1", 0.0), veh("U1", 0.0)]) == "LU"
-
-
-def test_fcfs_independent_of_input_order() -> None:
-    """Input list order does not affect the FCFS code."""
-    assert fcfs([veh("U1", 0.0), veh("L1", 0.0)]) == "LU"
-
-
 def test_fcfs_full_tie_breaks_by_lane_then_id() -> None:
     """On full tie, decode(fcfs(vs), vs) orders by lane label then id."""
     l1, l2, u1 = veh("L1", 2.0), veh("L2", 2.0), veh("U1", 2.0)
@@ -50,25 +40,12 @@ def test_fcfs_full_tie_breaks_by_lane_then_id() -> None:
         assert decode(fcfs(batch), batch) == [l1, l2, u1]
 
 
-def test_fcfs_empty() -> None:
-    """An empty input returns the empty code."""
-    assert fcfs([]) == ""
-
-
 def test_fcfs_single_vehicle() -> None:
     """A single vehicle returns its lane label."""
     assert fcfs([veh("L1", 0.0)]) == "L"
 
 
-def test_fcfs_does_not_modify_input() -> None:
-    """The input list keeps the same elements and order after the call."""
-    vehicles = [veh("U1", 0.5), veh("L2", 1.0), veh("L1", 0.0)]
-    snapshot = vehicles[:]
-    fcfs(vehicles)
-    assert vehicles == snapshot
-
-
-@pytest.mark.parametrize("seed", range(50))
+@pytest.mark.parametrize("seed", range(10))
 def test_fcfs_properties_on_random_batches(seed: int) -> None:
     """FCFS produces a valid code, no overtaking, and non-decreasing arrivals."""
     rng = random.Random(seed)

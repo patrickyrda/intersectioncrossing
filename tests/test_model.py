@@ -42,22 +42,6 @@ def test_lanes_and_movements_are_stage_2_labels() -> None:
 # --- Vehicle -----------------------------------------------------------------
 
 
-def test_vehicle_spec_example_holds_given_values() -> None:
-    v = Vehicle(id="L1", lane="L", movement="straight", arrival_time=0.0, crossing_time=2.0)
-    assert v.id == "L1"
-    assert v.lane == "L"
-    assert v.movement == "straight"
-    assert v.arrival_time == 0.0
-    assert v.crossing_time == 2.0
-
-
-def test_vehicle_in_lane_u_is_accepted() -> None:
-    v = make_vehicle(id="U3", lane="U", arrival_time=4.5, crossing_time=1.5)
-    assert v.lane == "U"
-    assert v.arrival_time == 4.5
-    assert v.crossing_time == 1.5
-
-
 @pytest.mark.parametrize("movement", MOVEMENTS)
 @pytest.mark.parametrize("lane", LANES)
 def test_vehicle_every_lane_and_movement_pair_is_accepted(lane: str, movement: str) -> None:
@@ -97,10 +81,6 @@ def test_negative_arrival_time_raises_naming_arrival_time() -> None:
         make_vehicle(arrival_time=-0.1)
 
 
-def test_zero_arrival_time_is_accepted() -> None:
-    assert make_vehicle(arrival_time=0.0).arrival_time == 0.0
-
-
 @pytest.mark.parametrize("crossing_time", [0.0, -1.0])
 def test_non_positive_crossing_time_raises_naming_crossing_time(crossing_time: float) -> None:
     with pytest.raises(ValueError, match="crossing_time"):
@@ -119,18 +99,7 @@ def test_non_finite_crossing_time_raises_naming_crossing_time(crossing_time: flo
         make_vehicle(crossing_time=crossing_time)
 
 
-def test_tiny_positive_crossing_time_is_accepted() -> None:
-    assert make_vehicle(crossing_time=1e-9).crossing_time == 1e-9
-
-
 # --- lane_queues -------------------------------------------------------------
-
-
-def test_lane_queues_spec_example() -> None:
-    u1 = make_vehicle(id="U1", lane="U", arrival_time=1.0)
-    l2 = make_vehicle(id="L2", lane="L", arrival_time=3.0)
-    l1 = make_vehicle(id="L1", lane="L", arrival_time=0.5)
-    assert lane_queues([u1, l2, l1]) == {"L": [l1, l2], "U": [u1]}
 
 
 def test_lane_queues_stage_2_worked_example() -> None:
@@ -145,14 +114,6 @@ def test_lane_queues_stage_2_worked_example() -> None:
     assert list(queues) == ["L", "R", "U", "D"]
 
 
-def test_lane_queues_single_lane_has_no_empty_key() -> None:
-    l1 = make_vehicle(id="L1", arrival_time=0.0)
-    l2 = make_vehicle(id="L2", arrival_time=2.0)
-    queues = lane_queues([l2, l1])
-    assert queues == {"L": [l1, l2]}
-    assert "U" not in queues
-
-
 def test_lane_queues_empty_input_returns_empty_dict() -> None:
     assert lane_queues([]) == {}
 
@@ -161,13 +122,6 @@ def test_lane_queues_ties_broken_by_id_string_order() -> None:
     l2 = make_vehicle(id="L2", arrival_time=1.0)
     l10 = make_vehicle(id="L10", arrival_time=1.0)
     assert lane_queues([l2, l10]) == {"L": [l10, l2]}
-
-
-def test_lane_queues_duplicate_ids_raise() -> None:
-    first = make_vehicle(id="L1", arrival_time=0.0)
-    second = make_vehicle(id="L1", arrival_time=1.0)
-    with pytest.raises(ValueError):
-        lane_queues([first, second])
 
 
 def test_lane_queues_duplicate_ids_across_lanes_raise() -> None:

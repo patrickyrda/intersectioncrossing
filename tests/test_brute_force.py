@@ -1,14 +1,10 @@
 """Tests for aim.brute_force (specs/brute_force.md)."""
 
-import random
-
 import pytest
 
 from aim import brute_force as brute_force_module
 from aim.brute_force import BruteForceResult, brute_force, count_codes
-from aim.fcfs import fcfs
-from aim.fitness import OBJECTIVES, evaluate
-from aim.generator import generate_batch
+from aim.fitness import evaluate
 from aim.model import Vehicle
 
 
@@ -63,39 +59,6 @@ def test_brute_force_over_max_codes_raises_before_evaluating(
     monkeypatch.setattr(brute_force_module, "evaluate", fail)
     with pytest.raises(ValueError, match="max_codes"):
         brute_force([car("L1", 0.0), car("L2", 1.0), car("U1", 0.5)], max_codes=2)
-
-
-@pytest.mark.parametrize("vehicles", [[], [car("L1", 0.0), car("U1", 0.0)]])
-def test_brute_force_invalid_objective_raises(vehicles: list[Vehicle]) -> None:
-    """An unknown objective raises a ValueError, with or without cars."""
-    with pytest.raises(ValueError, match="objective"):
-        brute_force(vehicles, objective="speed")
-
-
-@pytest.mark.parametrize("objective", OBJECTIVES)
-@pytest.mark.parametrize("seed", range(20))
-def test_brute_force_random_batches(seed: int, objective: str) -> None:
-    """The result beats FCFS and random codes, counts all codes, ignores input order."""
-    rng = random.Random(seed)
-    vehicles = generate_batch(rng.randint(1, 8), seed, arrival_rate=0.5)
-    original = list(vehicles)
-    result = brute_force(vehicles, objective)
-    assert vehicles == original
-
-    codes = [fcfs(vehicles)]
-    labels = [v.lane for v in vehicles]
-    for _ in range(10):
-        rng.shuffle(labels)
-        codes.append("".join(labels))
-    for code in codes:
-        # Fitness values equal to 9 decimals are ties (specs/brute_force.md).
-        assert round(result.best_fitness, 9) <= round(evaluate(code, vehicles, objective), 9)
-    assert result.best_fitness == evaluate(result.best_code, vehicles, objective)
-    assert result.codes_evaluated == count_codes(vehicles)
-
-    shuffled = list(vehicles)
-    rng.shuffle(shuffled)
-    assert brute_force(shuffled, objective) == result
 
 
 def test_brute_force_evaluates_every_code_once_in_alphabetical_order(

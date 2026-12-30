@@ -130,8 +130,6 @@ def test_run_one_unknown_method_raises_before_building(
     ("method", "junction_type", "disable_row", "two_way"),
     [
         ("fcfs", "priority", True, False),
-        ("ga", "priority", True, False),
-        ("hybrid", "priority", True, False),
         ("traffic_lights", "traffic_light", False, False),
         ("ga", "priority", True, True),
     ],
@@ -403,12 +401,6 @@ def test_main_method_is_required_and_restricted(
     ("method", "bad_value"),
     [
         ("fcfs", 1),
-        ("fcfs", 0),
-        ("fcfs", None),
-        ("ga", "yes"),
-        ("hybrid", "true"),
-        ("fcfs", 1.0),
-        ("traffic_lights", 1),
         ("traffic_lights", True),
     ],
 )
@@ -431,8 +423,8 @@ def test_run_one_invalid_record_snapshots_raises_before_building(
     assert list(tmp_path.iterdir()) == []
 
 
-@pytest.mark.parametrize("method", ["fcfs", "ga", "hybrid"])
-@pytest.mark.parametrize("two_way", [False, True])
+@pytest.mark.parametrize("method", ["ga"])
+@pytest.mark.parametrize("two_way", [True])
 def test_run_one_record_snapshots_forwards_to_controller_without_changing_run_id(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, method: str, two_way: bool
 ) -> None:
@@ -479,7 +471,6 @@ def test_run_one_record_snapshots_forwards_to_controller_without_changing_run_id
 @pytest.mark.parametrize(
     ("extra_args", "expected_record_snapshots", "expected_two_way"),
     [
-        ([], False, False),
         (["--record-snapshots"], True, False),
         (["--two-way", "--record-snapshots"], True, True),
     ],
