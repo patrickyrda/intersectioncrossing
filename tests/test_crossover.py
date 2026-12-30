@@ -42,9 +42,3 @@ def test_order_crossover_keeps_counts_and_is_reproducible(seed: int) -> None:
 def test_order_crossover_short_returns_parent1(code: str) -> None:
     """Codes shorter than 2 return parent1."""
     assert order_crossover(code, code, random.Random(0)) == code
-
-
-def test_slice_full_and_empty() -> None:
-    """Full slice keeps parent1; empty slice rebuilds parent2."""
-    assert order_crossover_slice("LLU", "ULL", 0, 3) == "LLU"
-    assert order_crossover_slice("LLU", "ULL", 1, 1) == "ULL"

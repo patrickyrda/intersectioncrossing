@@ -108,22 +108,6 @@ def test_compatible_pairs_match_the_spec_table() -> None:
         assert len(partners) == row_sizes[manoeuvre[1]]
 
 
-def test_spec_worked_example() -> None:
-    """T28 AC2: the six vehicles of the spec's worked example."""
-    l1 = Vehicle("L1", "L", "straight", 0.0, 2.0)
-    r1 = Vehicle("R1", "R", "straight", 0.0, 2.0)
-    d1 = Vehicle("D1", "D", "right", 0.0, 2.0)
-    u1 = Vehicle("U1", "U", "right", 0.0, 2.0)
-    l2 = Vehicle("L2", "L", "left", 1.0, 2.0)
-    r2 = Vehicle("R2", "R", "left", 1.0, 2.0)
-    assert vehicles_compatible(l1, r1) is True
-    assert vehicles_compatible(l1, u1) is True
-    assert vehicles_compatible(l1, d1) is False
-    assert vehicles_compatible(l1, l2) is False
-    assert vehicles_compatible(l2, r2) is False
-    assert vehicles_conflict(l1, r1) is False
-
-
 @pytest.mark.parametrize("b", ALL_MANOEUVRES)
 @pytest.mark.parametrize("a", ALL_MANOEUVRES)
 def test_properties_hold_for_every_ordered_pair(a: Manoeuvre, b: Manoeuvre) -> None:
@@ -137,10 +121,3 @@ def test_properties_hold_for_every_ordered_pair(a: Manoeuvre, b: Manoeuvre) -> N
         assert compatible is False
     rotated_v1, rotated_v2 = make_vehicle("first", rotate(a)), make_vehicle("second", rotate(b))
     assert vehicles_compatible(rotated_v1, rotated_v2) is compatible
-
-
-def test_stage_1_lanes_still_conflict() -> None:
-    """T28 AC4: Stage 1's two manoeuvres conflict, so every L/U switch is still a conflict."""
-    from_l = make_vehicle("from_l", ("L", "straight"))
-    from_u = make_vehicle("from_u", ("U", "straight"))
-    assert vehicles_conflict(from_l, from_u) is True

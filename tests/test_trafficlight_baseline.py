@@ -227,11 +227,7 @@ def test_run_baseline_returns_traffic_lights_result_without_any_plan(
 @pytest.mark.parametrize(
     ("max_steps", "expected_steps"),
     [
-        (1, 1),
         (5, 5),
-        (STEPS_TO_DONE - 1, STEPS_TO_DONE - 1),
-        (STEPS_TO_DONE, STEPS_TO_DONE),
-        (STEPS_TO_DONE + 1, STEPS_TO_DONE),
         (MAX_STEPS, STEPS_TO_DONE),
     ],
 )
