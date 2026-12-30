@@ -1,15 +1,17 @@
-"""Offline Seq2Seq evaluation, leak-free test-split loader and report writer.
+"""Offline and live SUMO Seq2Seq evaluation, test-split loader and report writer.
 
-See ``specs/seq2seq_eval.md`` (#1, #2 and #4). Never imports ``traci`` or ``torch``:
-all evaluation functions take a predictor object so unit tests run without PyTorch
-or SUMO.
+See ``specs/seq2seq_eval.md`` (#1, #2, #3 and #4). Never imports ``traci`` or ``torch``:
+offline functions take a predictor object and live SUMO functions delegate to
+``aim.runner.run_one``, so unit tests run without PyTorch or SUMO.
 """
 
 import dataclasses
 import json
+import math
+import numbers
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,20 +20,29 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from aim import runner as _runner
+from aim.controller import RunResult
 from aim.dataset import load_dataset
 from aim.encoding import decode
 from aim.fcfs import fcfs
 from aim.fitness import evaluate
 from aim.ga import GAConfig, run_ga
 from aim.model import Vehicle
+from aim.runner import RUN_METHODS, run_one
 from aim.seq2seq_data import split_dataset
 
 __all__ = [
     "OfflineEvalResult",
+    "SumoEvalResult",
     "evaluate_offline",
+    "evaluate_sumo",
     "load_test_split",
     "save_eval_report",
+    "summarize_sumo_run",
 ]
+
+_ORIGINAL_RUN_ONE = run_one
+"""Original ``aim.runner.run_one`` reference, used to honor patches on either module."""
 
 _FITNESS_TOL: float = 1e-9
 """Tolerance for matching target fitness or beating/tying FCFS fitness."""
@@ -87,6 +98,33 @@ def _optional_stat(values: list[float], fn: Callable[[Any], Any]) -> float | Non
     if not values:
         return None
     return float(fn(values))
+
+
+def _is_real(value: object) -> bool:
+    """Return whether ``value`` is a real number (a ``bool`` is not)."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool)
+
+
+def _is_int(value: object) -> bool:
+    """Return whether ``value`` is an integer (a ``bool`` is not)."""
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
+def _sample_std(values: list[float]) -> float:
+    """Return sample standard deviation (``ddof=1``), or ``0.0`` when fewer than 2 values."""
+    if len(values) < 2:
+        return 0.0
+    return float(np.std(values, ddof=1))
+
+
+def _resolve_model_id(model_path: str | Path, rows: list[dict[str, Any]]) -> str:
+    """Return ``seq2seq_model_id`` from executed seq2seq rows, else the checkpoint folder name."""
+    for row in rows:
+        if row.get("method") == "seq2seq" and row.get("seq2seq_model_id"):
+            return str(row["seq2seq_model_id"])
+    path = Path(model_path)
+    resolved_dir = path.parent if path.is_file() or path.suffix == ".pt" else path
+    return resolved_dir.name or str(path)
 
 
 def load_test_split(
@@ -461,6 +499,408 @@ def evaluate_offline(
     )
 
 
+def summarize_sumo_run(result: RunResult) -> dict[str, Any]:
+    """Compute every per-run SUMO KPI of ``specs/kpis.md`` from one ``RunResult``.
+
+    Pure function: never touches SUMO or files and never mutates ``result``.
+
+    Args:
+        result: Completed simulation outcome returned by ``run_one``, ``run_controller``
+            or ``run_baseline``.
+
+    Returns:
+        Flat JSON-serializable dict with copied run metadata and all per-run KPIs.
+    """
+    waiting_times = [
+        r.entry_time - r.arrival_time for r in result.vehicle_log if r.entry_time is not None
+    ]
+    passing_times = [
+        r.exit_time - r.entry_time
+        for r in result.vehicle_log
+        if r.entry_time is not None and r.exit_time is not None
+    ]
+    exit_times = [r.exit_time for r in result.vehicle_log if r.exit_time is not None]
+
+    clearing_time = float(max(exit_times)) if exit_times else 0.0
+    throughput = float(len(exit_times) / clearing_time * 3600.0) if clearing_time > 0.0 else 0.0
+
+    average_waiting_time = float(np.mean(waiting_times)) if waiting_times else 0.0
+    std_waiting_time = _sample_std(waiting_times)
+    min_waiting_time = float(min(waiting_times)) if waiting_times else 0.0
+    max_waiting_time = float(max(waiting_times)) if waiting_times else 0.0
+
+    average_passing_time = float(np.mean(passing_times)) if passing_times else 0.0
+    std_passing_time = _sample_std(passing_times)
+    min_passing_time = float(min(passing_times)) if passing_times else 0.0
+    max_passing_time = float(max(passing_times)) if passing_times else 0.0
+
+    queue_values = [q for _, _, q in result.queue_log]
+    average_queue_length = float(np.mean(queue_values)) if queue_values else 0.0
+    max_queue_length = int(max(queue_values)) if queue_values else 0
+
+    n_decisions = len(result.decision_log)
+    if n_decisions > 0:
+        decision_ms = [d.decision_time_s * 1000.0 for d in result.decision_log]
+        average_decision_time_ms: float | None = float(np.mean(decision_ms))
+        max_decision_time_ms: float | None = float(max(decision_ms))
+    else:
+        average_decision_time_ms = None
+        max_decision_time_ms = None
+
+    fallback_count = (
+        sum(1 for d in result.decision_log if d.solver != "seq2seq")
+        if result.method == "seq2seq"
+        else 0
+    )
+
+    return {
+        "run_id": result.run_id,
+        "method": result.method,
+        "seed": result.seed,
+        "arrival_rate": result.arrival_rate,
+        "two_way": result.two_way,
+        "n_vehicles": result.n_vehicles,
+        "seq2seq_model_id": result.seq2seq_model_id,
+        "clearing_time": clearing_time,
+        "throughput": throughput,
+        "average_waiting_time": average_waiting_time,
+        "std_waiting_time": std_waiting_time,
+        "min_waiting_time": min_waiting_time,
+        "max_waiting_time": max_waiting_time,
+        "average_passing_time": average_passing_time,
+        "std_passing_time": std_passing_time,
+        "min_passing_time": min_passing_time,
+        "max_passing_time": max_passing_time,
+        "average_queue_length": average_queue_length,
+        "max_queue_length": max_queue_length,
+        "collisions": int(result.collisions),
+        "teleports": int(result.teleports),
+        "n_decisions": n_decisions,
+        "average_decision_time_ms": average_decision_time_ms,
+        "max_decision_time_ms": max_decision_time_ms,
+        "fallback_count": fallback_count,
+    }
+
+
+@dataclass(frozen=True)
+class SumoEvalResult:
+    """Outcome of live SUMO evaluation across methods, arrival rates and seeds.
+
+    Attributes:
+        model_id: Identifier of the evaluated Seq2Seq model.
+        runs_df: One row per SUMO run produced by ``summarize_sumo_run``.
+        summary: Grouped ``(method, arrival_rate)`` aggregates and paired Seq2Seq
+            comparisons against every baseline method present.
+    """
+
+    model_id: str
+    runs_df: pd.DataFrame
+    summary: dict[str, Any]
+
+
+_BY_METHOD_RATE_METRICS: tuple[str, ...] = (
+    "clearing_time",
+    "average_waiting_time",
+    "max_waiting_time",
+    "throughput",
+    "average_queue_length",
+    "max_queue_length",
+)
+"""Per-run scalar KPIs summarized by mean and sample std per ``(method, arrival_rate)``."""
+
+
+def _validate_sumo_eval_inputs(
+    *,
+    methods: Sequence[str],
+    arrival_rates: Sequence[float],
+    seeds: Sequence[int],
+    n_cars: int,
+    crossing_time: float,
+    switch_time: float,
+    two_way: bool,
+    forbidden_seeds: Collection[int] | None,
+) -> tuple[list[str], list[float], list[int]]:
+    """Validate ``evaluate_sumo`` arguments before launching any simulation."""
+    if isinstance(methods, (str, bytes)):
+        raise ValueError(f"methods must be a non-empty sequence of method names, got {methods!r}")
+    method_list = list(methods)
+    if not method_list:
+        raise ValueError("methods must be non-empty")
+    for method in method_list:
+        if not isinstance(method, str) or method not in RUN_METHODS:
+            raise ValueError(f"methods must only contain values in {RUN_METHODS}, got {method!r}")
+
+    rate_list: list[float] = []
+    for rate in arrival_rates:
+        if not _is_real(rate) or not math.isfinite(float(rate)) or float(rate) <= 0.0:
+            raise ValueError(f"arrival_rates must contain finite values > 0, got {rate!r}")
+        rate_list.append(float(rate))
+    if not rate_list:
+        raise ValueError("arrival_rates must be non-empty")
+
+    seed_list: list[int] = []
+    for seed in seeds:
+        if not _is_int(seed):
+            raise ValueError(f"seeds must contain ints, got {seed!r}")
+        seed_list.append(int(seed))
+    if not seed_list:
+        raise ValueError("seeds must be non-empty")
+
+    if forbidden_seeds is not None:
+        forbidden_ints = {int(s) for s in forbidden_seeds if _is_int(s)}
+        overlap = sorted(set(seed_list) & forbidden_ints)
+        if overlap:
+            raise ValueError(
+                f"seeds must not overlap forbidden_seeds; overlapping seeds: {overlap}"
+            )
+
+    if not _is_int(n_cars) or n_cars < 1:
+        raise ValueError(f"n_cars must be an int >= 1, got {n_cars!r}")
+    if (
+        not _is_real(crossing_time)
+        or not math.isfinite(float(crossing_time))
+        or float(crossing_time) <= 0.0
+    ):
+        raise ValueError(f"crossing_time must be finite and > 0, got {crossing_time!r}")
+    if (
+        not _is_real(switch_time)
+        or not math.isfinite(float(switch_time))
+        or float(switch_time) < 0.0
+    ):
+        raise ValueError(f"switch_time must be finite and >= 0, got {switch_time!r}")
+    if not isinstance(two_way, bool):
+        raise ValueError(f"two_way must be a bool, got {two_way!r}")
+
+    return method_list, rate_list, seed_list
+
+
+def _aggregate_by_method_rate(
+    rows: list[dict[str, Any]],
+    methods: list[str],
+    arrival_rates: list[float],
+) -> list[dict[str, Any]]:
+    """Aggregate per-run SUMO KPI rows by ``(method, arrival_rate)``."""
+    grouped: dict[tuple[str, float], list[dict[str, Any]]] = {}
+    for row in rows:
+        key = (str(row["method"]), float(row["arrival_rate"]))
+        grouped.setdefault(key, []).append(row)
+
+    aggregates: list[dict[str, Any]] = []
+    for rate in dict.fromkeys(arrival_rates):
+        for method in dict.fromkeys(methods):
+            group = grouped.get((method, rate), [])
+            if not group:
+                continue
+            entry: dict[str, Any] = {
+                "method": method,
+                "arrival_rate": rate,
+                "n_seeds": len(group),
+            }
+            for metric in _BY_METHOD_RATE_METRICS:
+                values = [float(r[metric]) for r in group]
+                entry[f"{metric}_mean"] = float(np.mean(values))
+                entry[f"{metric}_std"] = _sample_std(values)
+
+            decision_values = [
+                float(r["average_decision_time_ms"])
+                for r in group
+                if r["average_decision_time_ms"] is not None
+            ]
+            if decision_values:
+                entry["average_decision_time_ms_mean"] = float(np.mean(decision_values))
+                entry["average_decision_time_ms_std"] = _sample_std(decision_values)
+            else:
+                entry["average_decision_time_ms_mean"] = None
+                entry["average_decision_time_ms_std"] = None
+
+            entry["collisions_total"] = int(sum(int(r["collisions"]) for r in group))
+            entry["teleports_total"] = int(sum(int(r["teleports"]) for r in group))
+            entry["fallback_count_total"] = int(sum(int(r["fallback_count"]) for r in group))
+            aggregates.append(entry)
+    return aggregates
+
+
+def _compute_paired_vs_baselines(
+    rows: list[dict[str, Any]],
+    methods: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Compute paired Seq2Seq comparisons against every other method across ``(rate, seed)``."""
+    unique_methods = list(dict.fromkeys(methods))
+    if "seq2seq" not in unique_methods:
+        return {}
+
+    by_method_pair: dict[str, dict[tuple[float, int], dict[str, Any]]] = {}
+    for row in rows:
+        method = str(row["method"])
+        pair_key = (float(row["arrival_rate"]), int(row["seed"]))
+        by_method_pair.setdefault(method, {})[pair_key] = row
+
+    seq2seq_runs = by_method_pair.get("seq2seq", {})
+    paired: dict[str, dict[str, Any]] = {}
+
+    for ref in unique_methods:
+        if ref == "seq2seq":
+            continue
+        ref_runs = by_method_pair.get(ref, {})
+        common_keys = [key for key in seq2seq_runs if key in ref_runs]
+        if not common_keys:
+            continue
+
+        clearing_gains = [
+            _pct_gain(
+                float(ref_runs[k]["clearing_time"]),
+                float(seq2seq_runs[k]["clearing_time"]),
+            )
+            for k in common_keys
+        ]
+        clearing_gaps = [
+            _pct_gap(
+                float(ref_runs[k]["clearing_time"]),
+                float(seq2seq_runs[k]["clearing_time"]),
+            )
+            for k in common_keys
+        ]
+        waiting_gains = [
+            _pct_gain(
+                float(ref_runs[k]["average_waiting_time"]),
+                float(seq2seq_runs[k]["average_waiting_time"]),
+            )
+            for k in common_keys
+        ]
+        waiting_gaps = [
+            _pct_gap(
+                float(ref_runs[k]["average_waiting_time"]),
+                float(seq2seq_runs[k]["average_waiting_time"]),
+            )
+            for k in common_keys
+        ]
+
+        ref_dec_ms: list[float] = []
+        s2s_dec_ms: list[float] = []
+        for k in common_keys:
+            r_ms = ref_runs[k]["average_decision_time_ms"]
+            s_ms = seq2seq_runs[k]["average_decision_time_ms"]
+            if r_ms is not None and s_ms is not None:
+                ref_dec_ms.append(float(r_ms))
+                s2s_dec_ms.append(float(s_ms))
+
+        decision_speedup: float | None = None
+        if ref_dec_ms and s2s_dec_ms:
+            s2s_mean_ms = float(np.mean(s2s_dec_ms))
+            if s2s_mean_ms > 0.0:
+                decision_speedup = float(np.mean(ref_dec_ms) / s2s_mean_ms)
+
+        paired[ref] = {
+            "n_pairs": len(common_keys),
+            "clearing_time": {
+                "gain_pct_mean": float(np.mean(clearing_gains)),
+                "gain_pct_std": _sample_std(clearing_gains),
+                "gap_pct_mean": float(np.mean(clearing_gaps)),
+                "gap_pct_std": _sample_std(clearing_gaps),
+            },
+            "average_waiting_time": {
+                "gain_pct_mean": float(np.mean(waiting_gains)),
+                "gain_pct_std": _sample_std(waiting_gains),
+                "gap_pct_mean": float(np.mean(waiting_gaps)),
+                "gap_pct_std": _sample_std(waiting_gaps),
+            },
+            "decision_speedup": decision_speedup,
+        }
+
+    return paired
+
+
+def evaluate_sumo(
+    model_path: str | Path,
+    *,
+    methods: Sequence[str] = ("seq2seq", "fcfs", "ga", "hybrid", "traffic_lights"),
+    arrival_rates: Sequence[float] = (0.1, 0.2),
+    seeds: Sequence[int] = (100, 101, 102, 103, 104),
+    n_cars: int = 60,
+    crossing_time: float,
+    switch_time: float,
+    two_way: bool = True,
+    forbidden_seeds: Collection[int] | None = None,
+) -> SumoEvalResult:
+    """Benchmark a Seq2Seq checkpoint live in SUMO against baseline methods via ``run_one``.
+
+    Validates every argument (including unseen-seed checks against ``forbidden_seeds``)
+    before running any simulation.
+
+    Args:
+        model_path: Seq2Seq checkpoint directory or ``weights.pt`` file, forwarded to
+            ``run_one`` only when ``method == "seq2seq"``.
+        methods: Non-empty sequence of methods from ``RUN_METHODS``.
+        arrival_rates: Non-empty sequence of finite arrival rates ``> 0`` (cars/s/lane).
+        seeds: Non-empty sequence of integer scenario seeds.
+        n_cars: Number of cars per simulation (``>= 1``).
+        crossing_time: Calibrated crossing time in seconds (finite and ``> 0``).
+        switch_time: Calibrated switching time in seconds (finite and ``>= 0``).
+        two_way: ``True`` for Stage 2 (two-way roads), ``False`` for Stage 1 (one-way).
+        forbidden_seeds: Optional collection of seeds (e.g. training/dataset seeds)
+            disallowed from ``seeds``.
+
+    Returns:
+        A ``SumoEvalResult`` containing per-run KPIs and grouped / paired summaries.
+
+    Raises:
+        ValueError: If any input is invalid or ``seeds`` overlaps ``forbidden_seeds``.
+    """
+    method_list, rate_list, seed_list = _validate_sumo_eval_inputs(
+        methods=methods,
+        arrival_rates=arrival_rates,
+        seeds=seeds,
+        n_cars=n_cars,
+        crossing_time=crossing_time,
+        switch_time=switch_time,
+        two_way=two_way,
+        forbidden_seeds=forbidden_seeds,
+    )
+
+    active_run_one = run_one if run_one is not _ORIGINAL_RUN_ONE else _runner.run_one
+    rows: list[dict[str, Any]] = []
+    for rate in rate_list:
+        for seed in seed_list:
+            for method in method_list:
+                result = active_run_one(
+                    method,
+                    seed=seed,
+                    arrival_rate=rate,
+                    crossing_time=float(crossing_time),
+                    switch_time=float(switch_time),
+                    n_cars=int(n_cars),
+                    two_way=two_way,
+                    model_path=model_path if method == "seq2seq" else None,
+                )
+                rows.append(summarize_sumo_run(result))
+
+    model_id = _resolve_model_id(model_path, rows)
+    by_method_rate = _aggregate_by_method_rate(rows, method_list, rate_list)
+    paired_vs_baselines = _compute_paired_vs_baselines(rows, method_list)
+
+    summary: dict[str, Any] = {
+        "model_id": model_id,
+        "methods": method_list,
+        "arrival_rates": rate_list,
+        "seeds": seed_list,
+        "n_cars": int(n_cars),
+        "crossing_time": float(crossing_time),
+        "switch_time": float(switch_time),
+        "two_way": two_way,
+        "n_runs": len(rows),
+        "total_collisions": int(sum(int(r["collisions"]) for r in rows)),
+        "total_teleports": int(sum(int(r["teleports"]) for r in rows)),
+        "by_method_rate": by_method_rate,
+        "paired_vs_baselines": paired_vs_baselines,
+    }
+
+    return SumoEvalResult(
+        model_id=model_id,
+        runs_df=pd.DataFrame(rows),
+        summary=summary,
+    )
+
+
 def _fmt_float(value: float | None, digits: int = 4, suffix: str = "") -> str:
     """Format an optional float for Markdown tables, returning ``n/a`` when ``None``."""
     if value is None:
@@ -468,14 +908,25 @@ def _fmt_float(value: float | None, digits: int = 4, suffix: str = "") -> str:
     return f"{value:.{digits}f}{suffix}"
 
 
+def _fmt_mean_std(mean: float | None, std: float | None, digits: int = 2) -> str:
+    """Format an optional ``mean ± std`` pair for Markdown tables."""
+    if mean is None:
+        return "n/a"
+    std_val = 0.0 if std is None else std
+    return f"{mean:.{digits}f} ± {std_val:.{digits}f}"
+
+
 def _format_summary_markdown(
     offline: OfflineEvalResult | None,
+    sumo: SumoEvalResult | None,
     pipeline_meta: dict[str, Any] | None,
 ) -> str:
-    """Render a concise Markdown summary report for offline evaluation results."""
+    """Render a concise Markdown summary report for offline and/or live SUMO results."""
     lines: list[str] = ["# Seq2Seq Evaluation Summary", ""]
     if offline is not None:
         lines.append(f"- **Model:** `{offline.model_id}`")
+    elif sumo is not None:
+        lines.append(f"- **Model:** `{sumo.model_id}`")
     if pipeline_meta:
         for key, value in pipeline_meta.items():
             lines.append(f"- **{key}:** `{value}`")
@@ -539,6 +990,85 @@ def _format_summary_markdown(
         lines.append(f"- **Speedup vs GA:** {_fmt_float(s['speedup_vs_ga'], 2, 'x')}")
         lines.append("")
 
+    if sumo is not None:
+        ss = sumo.summary
+        total_col = ss["total_collisions"]
+        total_tel = ss["total_teleports"]
+        safety_status = "PASS" if total_col == 0 and total_tel == 0 else "FAIL"
+        lines.extend(
+            [
+                "## Live SUMO Evaluation",
+                "",
+                f"Executed **{ss['n_runs']}** runs "
+                f"({len(ss['methods'])} methods, {len(ss['arrival_rates'])} arrival rates, "
+                f"{len(ss['seeds'])} seeds, `n_cars={ss['n_cars']}`, `two_way={ss['two_way']}`).",
+                "",
+                f"- **Zero-collision check:** {safety_status} "
+                f"(collisions: {total_col}, teleports: {total_tel})",
+                "",
+                "### Per-Method & Arrival-Rate KPIs",
+                "",
+                "| Rate | Method | Clearing (s) | Avg Wait (s) | Max Wait (s) "
+                "| Throughput (veh/h) | Avg Queue | Max Queue | Decision (ms) "
+                "| Collisions | Teleports | Fallbacks |",
+                "|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in ss["by_method_rate"]:
+            clearing_s = _fmt_mean_std(row["clearing_time_mean"], row["clearing_time_std"])
+            avg_wait_s = _fmt_mean_std(
+                row["average_waiting_time_mean"], row["average_waiting_time_std"]
+            )
+            max_wait_s = _fmt_mean_std(row["max_waiting_time_mean"], row["max_waiting_time_std"])
+            throughput_s = _fmt_mean_std(row["throughput_mean"], row["throughput_std"], 1)
+            avg_q_s = _fmt_mean_std(
+                row["average_queue_length_mean"], row["average_queue_length_std"]
+            )
+            max_q_s = _fmt_mean_std(row["max_queue_length_mean"], row["max_queue_length_std"])
+            dec_ms_s = _fmt_mean_std(
+                row["average_decision_time_ms_mean"], row["average_decision_time_ms_std"], 3
+            )
+            lines.append(
+                f"| {row['arrival_rate']:g} "
+                f"| {row['method']} "
+                f"| {clearing_s} "
+                f"| {avg_wait_s} "
+                f"| {max_wait_s} "
+                f"| {throughput_s} "
+                f"| {avg_q_s} "
+                f"| {max_q_s} "
+                f"| {dec_ms_s} "
+                f"| {row['collisions_total']} "
+                f"| {row['teleports_total']} "
+                f"| {row['fallback_count_total']} |"
+            )
+        lines.append("")
+
+        paired = ss.get("paired_vs_baselines", {})
+        if paired:
+            lines.extend(
+                [
+                    "### Paired Comparisons vs Baselines (Seq2Seq)",
+                    "",
+                    "| Baseline | Pairs | Clearing Gain (%) | Clearing Gap (%) "
+                    "| Wait Gain (%) | Wait Gap (%) | Decision Speedup |",
+                    "|---|---:|---:|---:|---:|---:|---:|",
+                ]
+            )
+            for ref, comp in paired.items():
+                ct = comp["clearing_time"]
+                wt = comp["average_waiting_time"]
+                lines.append(
+                    f"| {ref} "
+                    f"| {comp['n_pairs']} "
+                    f"| {_fmt_float(ct['gain_pct_mean'], 2, '%')} "
+                    f"| {_fmt_float(ct['gap_pct_mean'], 2, '%')} "
+                    f"| {_fmt_float(wt['gain_pct_mean'], 2, '%')} "
+                    f"| {_fmt_float(wt['gap_pct_mean'], 2, '%')} "
+                    f"| {_fmt_float(comp['decision_speedup'], 2, 'x')} |"
+                )
+            lines.append("")
+
     return "\n".join(lines)
 
 
@@ -546,7 +1076,7 @@ def save_eval_report(
     out_dir: str | Path,
     *,
     offline: OfflineEvalResult | None = None,
-    sumo: Any | None = None,
+    sumo: SumoEvalResult | None = None,
     pipeline_meta: dict[str, Any] | None = None,
 ) -> dict[str, Path]:
     """Write JSON, CSV and Markdown evaluation artifacts under ``out_dir``.
@@ -556,7 +1086,7 @@ def save_eval_report(
     Args:
         out_dir: Destination report folder (e.g. ``results/seq2seq/<exp_name>/``).
         offline: Optional offline evaluation result.
-        sumo: Optional live SUMO evaluation result (SUMO tables added in T50).
+        sumo: Optional live SUMO evaluation result.
         pipeline_meta: Optional metadata dict stored in ``report.json`` and ``summary.md``.
 
     Returns:
@@ -581,10 +1111,19 @@ def save_eval_report(
         offline.per_snapshot.to_csv(offline_csv_path, index=False)
         paths["offline_per_snapshot"] = offline_csv_path
 
+    if sumo is not None:
+        sumo_summary_path = folder / "sumo_summary.json"
+        sumo_summary_path.write_text(json.dumps(sumo.summary, indent=2), encoding="utf-8")
+        paths["sumo_summary"] = sumo_summary_path
+
+        sumo_csv_path = folder / "sumo_runs.csv"
+        sumo.runs_df.to_csv(sumo_csv_path, index=False)
+        paths["sumo_runs"] = sumo_csv_path
+
     report: dict[str, Any] = {
         "pipeline_meta": pipeline_meta,
         "offline": offline.summary if offline is not None else None,
-        "sumo": getattr(sumo, "summary", None) if sumo is not None else None,
+        "sumo": sumo.summary if sumo is not None else None,
         "created_at": datetime.now(UTC).isoformat(),
     }
     report_path = folder / "report.json"
@@ -592,7 +1131,9 @@ def save_eval_report(
     paths["report"] = report_path
 
     summary_path = folder / "summary.md"
-    summary_path.write_text(_format_summary_markdown(offline, pipeline_meta), encoding="utf-8")
+    summary_path.write_text(
+        _format_summary_markdown(offline, sumo, pipeline_meta), encoding="utf-8"
+    )
     paths["summary"] = summary_path
 
     return paths
